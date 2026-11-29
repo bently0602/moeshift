@@ -45,6 +45,16 @@ constexpr int HTTP_POLLING_SECONDS = 1;
 // 成本」的比值决定 n_max 该取多少，而这是 DSpark 值不值得做的唯一判据。
 // 注意日志级别为 debug 的那条 "accepted %2zu/%2zu" 在部分受理路径上不会打印，
 // 所以这里单独埋点，不走日志系统。
+// DFlash/DSpark block drafts: small compute batches suffice (see the draft context setup)
+static bool spec_block_draft(const common_params & params) {
+    for (const auto t : params.speculative.types) {
+        if (t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH || t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool spec_probe_on() {
     static const bool on = [] {
         const char * p = std::getenv("LLAMA_SPEC_PROBE");
@@ -710,6 +720,7 @@ private:
     // set to llama_model_n_swa(model)
     // if swa_full is enabled, this is set to 0 to simulate a non-SWA model
     int32_t n_swa;
+    bool inkling_expert_streaming = false;
 
     // slots / clients
     std::vector<server_slot> slots;
@@ -836,7 +847,7 @@ private:
                 bool measure_model_bytes = true;
 
                 // as for the draft context below
-                params_dft.n_ubatch = std::min(params_dft.n_ubatch, 512);
+                params_dft.n_ubatch = std::min(params_dft.n_ubatch, spec_block_draft(params_base) ? 64 : 512);
 
                 if (has_draft) {
                     const auto & params_spec = params_base.speculative.draft;
@@ -923,6 +934,11 @@ private:
             return false;
         }
 
+        char architecture[32];
+        inkling_expert_streaming = !params_base.moe_experts.empty() &&
+            llama_model_meta_val_str(model_tgt, "general.architecture", architecture, sizeof(architecture)) > 0 &&
+            std::string(architecture) == "inkling2_loop";
+
         vocab = llama_model_get_vocab(model_tgt);
 
         n_ctx = llama_n_ctx(ctx_tgt);
@@ -941,7 +957,11 @@ private:
             // sized by n_ubatch and stay allocated: at the worker's 6,144-token prefill batch a
             // Qwen3.5-0.8B draft context held about 7.5 GB (MACM5MAX36GB.md, confidence-gated draft
             // model). A small draft model loses nothing by taking its prompt 512 tokens at a time.
-            params_dft.n_ubatch = std::min(params_dft.n_ubatch, 512);
+            // A DFlash/DSpark draft decodes at most one block (block_size tokens) at a time and takes
+            // the prompt features 64 tokens at a time: its full-vocabulary logits made 512-token
+            // buffers cost about 0.5 GB, and every GB taken from the file cache means more expert
+            // reads from the SSD (MACM5MAX36GB.md, DSpark drafting for Qwen3.6).
+            params_dft.n_ubatch = std::min(params_dft.n_ubatch, spec_block_draft(params_base) ? 64 : 512);
 
             params_dft.devices      = params_spec.devices;
             params_dft.model        = params_spec.mparams;
@@ -3134,12 +3154,18 @@ private:
                             ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ||
                             n_swa > 0);
 
+                    // Every split can reread the same experts in all 48 visits.
+                    if (inkling_expert_streaming && !slot.task->params.cache_prompt) {
+                        do_checkpoint = false;
+                    }
+
                     const int32_t n_before_user = slot.task->params.n_before_user;
                     // With one checkpoint and no minimum spacing, the checkpoint near the prompt's
                     // end replaces the one before the user input, so splitting the batch there only
                     // adds a batch.
                     const bool n_before_user_known = n_before_user > 0 &&
-                        (params_base.n_ctx_checkpoints > 1 || params_base.checkpoint_min_step > 0);
+                        (params_base.n_ctx_checkpoints > 1 || params_base.checkpoint_min_step > 0) &&
+                        (!inkling_expert_streaming || do_checkpoint);
 
                     bool has_mtmd = false;
 

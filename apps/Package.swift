@@ -11,5 +11,6 @@ let package = Package(
         .executableTarget(name: "FlashNextApp", dependencies: ["MoEShiftAppKit"]),
         .executableTarget(name: "A3BApp", dependencies: ["MoEShiftAppKit"]),
         .executableTarget(name: "FlashNextCoderApp", dependencies: ["MoEShiftAppKit"]),
+        .executableTarget(name: "InklingApp", dependencies: ["MoEShiftAppKit"]),
     ]
 )

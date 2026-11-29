@@ -4112,6 +4112,21 @@ the Flash Next template supports tools. A test with one `get_weather` function
 
 Multiple tools, parallel calls and `tool_choice` were not tested.
 
+**Invalid tool calls (uncommitted).** Inkling's format constrained generation only when a tool call
+was required, so with `tool_choice: auto` it once called a tool that was not offered (`bash`, with the
+`edit` tool's argument names, on an edit task whose target did not exist), and the parser's failure
+became HTTP 500 with no response. Two changes in `common/chat.cpp`:
+
+- Inkling, as the auto-parser formats (the Qwen models) already do: a lazy grammar from
+  `<|content_invoke_tool_json|>` on, so the JSON names an offered tool with arguments that fit its
+  schema; the name the template writes before that marker is free text (the JSON carries the tool).
+  That task then gave a valid `edit` call, the 7 other tasks were byte-identical to before, with
+  and without drafting.
+- Every format: a final output that does not parse keeps what parsed before the failure (reasoning,
+  text) and returns the rest as text, with a warning, instead of throwing. Outputs that parse are
+  unchanged (`test-chat`, `test-chat-peg-parser`, `test-chat-auto-parser` pass). A call cut off by
+  the token limit is still returned as a call with incomplete arguments, as before.
+
 ## Flash Next Coder (C1)
 
 [ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF)
@@ -4185,6 +4200,808 @@ Scripts and results are in `/Volumes/Data/moeshift-scratch/coder/`. Not tested: 
 benchmarks of our own (the model card reports SWE-bench Verified 79.20 against 82.80 for BF16, and
 LiveCodeBench v6 87.43 for both, at xhigh effort), vision, long contexts, tuning the profile for the
 Coder (prefetch depth, decode window), and prepared files on an external drive.
+
+## Inkling 2 Mini backport (uncommitted)
+
+Upstream commit `4f8891e` (Add Inkling 2 Mini support) was merged into this fork. The fork's
+own expert runtime differs from upstream's, so some parts were adapted rather than copied:
+
+- **Expert FFN fast path:** upstream's decode fast path added `n_tokens == 1` for every
+  architecture. Here it applies to Inkling only, so Flash Next's 2-row speculative steps keep the
+  resident/missing path.
+- **Demand reads:** the fork's persistent reader threads and split reads stay. Inkling visits
+  with their own window read whole experts, so upstream's copy from another visit can run first.
+  Late guesses go to the window owner of visits that share a window.
+- **Decode pins:** upstream's `decode_pins` duplicated the fork's `step_experts`; the latter is kept.
+- **Prefill:** the staged pipeline (M1) is off for Inkling, since only `build_qwen_moe_ffn`
+  reads staged views. Upstream's 512-row threshold and dense-prefill rule belong to its own
+  pipeline and were not carried over. Inkling's bounded prefill reads keep upstream's vectored
+  reads of adjacent experts.
+- **Metal:** the flash-attention block mask check gained upstream's bound on query rows past the
+  mask; the fork's 8-column `used` bits stay.
+
+Flash Next regression on the M5 Max 36 GB, previous build (`main` at `e38be48`) against the
+merged build, interleaved, a fresh server per build and round, two rounds, greedy decoding with
+the shipped profile (2 decode rows, n-gram drafts):
+
+| Request | Runs per build | Output | Generation (tok/s), previous → merged |
+|---|---:|---|---|
+| `short.json` (with warmup) | 6 | identical | 24.3–25.7 → 24.6–25.7 |
+| Code prompt, thinking on, 900 tokens | 2 | identical | 22.8, 23.7 → 23.4, 23.7 |
+| `long.json` (6k-token prompt) | 2 | identical | 21.0, 21.6 → 21.2, 21.7; prompt 7.53, 7.50 s → 7.75, 7.49 s |
+
+All 10 responses per build were identical. Speed differences are within run-to-run noise. Memory
+was not measured; nothing Flash Next allocates changed. Checks: `test-llama-archs -a inkling2_loop`
+passes on Metal against the CPU (NMSE 2.2e-7, synthetic weights); onboarding tests pass; router tests
+fail in `test_worker_rejects_speculative_options` with both builds (the test predates speculative decoding).
+The full `test-llama-archs` run stops at `qwen4exp` (missing `hyper_connection.count` in the synthetic
+model), as before the merge. `test-backend-ops -o FLASH_ATTN_EXT` on Metal: 4,752 of 4,752 passed.
+
+### Inkling 2 Mini end to end
+
+The pinned GGUF (17,629,760,736 bytes) and its experts (15.8 GB, prepared and verified with the
+wizard's `prepare`) were kept on `/Volumes/Data`. Three builds ran upstream's
+Inkling template (`configs/inkling-2-mini.json` at the time, since folded into
+[moeshift.json](configs/moeshift.json)): this fork, upstream `4f8891e` with the same experts, and
+upstream loading the whole GGUF without experts (`q8_0` KV, the template's other generic settings).
+
+**Quality.** `llama-perplexity` with `--kl-divergence` against logits from upstream's whole-GGUF load
+(`f16` KV), 4 chunks of 512 tokens of the prose corpus (`b2/corpus.txt`), streaming builds with the
+template's expert settings, `q8_0` KV and a 128-slot bank:
+
+| Build, path | PPL (reference 2.7703) | Mean KLD | 99% KLD | Same top token |
+|---|---:|---:|---:|---:|
+| Fork, prefill (512-token batches) | 2.7703 | 0.003896 | 0.0328 | 96.57 ± 0.57% |
+| Upstream, prefill | 2.7638 | 0.003899 | 0.0296 | 97.94 ± 0.45% |
+| Fork, decode (1-token batches, shared windows) | 2.7788 | 0.004193 | 0.0385 | 97.16 ± 0.52% |
+| Upstream, decode | 2.7788 | 0.004193 | 0.0385 | 97.16 ± 0.52% |
+| Fork, whole GGUF, `f16` KV | 2.7657 | 0.002195 | — | 97.55 ± 0.48% |
+
+- Decode, the path the backport changed most (shared windows, demand reads, fused activation), gave
+  every statistic the same as upstream.
+- Prefill differs slightly from upstream with the same mean KLD. The difference is in the fork's tree,
+  not the expert runtime: the whole-GGUF load differs as well, flash attention off makes fork and upstream
+  identical (KLD 0.002707 each), and disabling the fork's 8-column-group skip (L5) changed nothing.
+  The flash-attention kernel bodies match apart from that skip. Not isolated further.
+- Upstream's prefill pipeline on or off gave the same upstream result.
+
+**Server.** Fresh server per build, greedy requests: a warmup and the short benchmark prompt, a coding
+prompt with thinking, an arithmetic question, a tool call, `long.json` (6,150 tokens), a two-turn
+conversation with the prompt cache, the short prompt again. One run each.
+
+| Build | Short prompt, generation | Long prompt, processing / generation | Peak system memory (internal + wired + compressed) |
+|---|---:|---:|---:|
+| Fork | 22.6 tok/s | 291 / 19.3 tok/s | 20.5 GB (12.1 GB before start) |
+| Upstream, experts | 22.5 tok/s | 83 / 16.4 tok/s | 22.3 GB (11.0 GB before start) |
+| Upstream, whole GGUF | 33.7 tok/s | 781 / 31.9 tok/s | 31.5 GB (9.9 GB before start) |
+
+- All requests succeeded. All three builds answered the arithmetic question right (3 h 10 min) and
+  called `get_weather` with `{"city":"Vienna"}`. Repeating the short prompt gave the same output.
+- Texts differ between all three builds after the first 50–450 characters, upstream's two modes
+  included, as expected from different summation orders under greedy decoding.
+- All three return reasoning even with `enable_thinking: false`: the model's behavior, not the backport's.
+- Swap unchanged (875 MB) in every run. The faster long prompt in the fork is one run each and was not
+  investigated.
+
+Scripts and results: `/Volumes/Data/moeshift-scratch/ink/` (`e2e/`, `kld/`).
+
+### Switch to ISTA-DASLab GSQ-RCO IQ3_S
+
+The wizard preset and template now use
+[ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF)
+`IQ3_S` (revision `f0da109`), model ID `inkling-2-mini-rco-gsq-iq3-s`, instead of the Unsloth file
+above. It has the same architecture and loop metadata; its experts are a per-layer mix (gate and up
+IQ1_S to IQ3_S, down Q2_0 or IQ4_NL) without NVFP4 scale tensors. No code changed.
+
+| Files | Unsloth UD-Q4_K_XL | ISTA GSQ-RCO IQ3_S |
+|---|---:|---:|
+| GGUF | 17.63 GB | 11.43 GB |
+| Prepared experts | 15.80 GB | 9.52 GB |
+| Expert bytes per decode slot, 48 visits | 230.9 MB | 155.9 MB |
+
+**Quality** (same corpus and method as above):
+
+- Whole GGUF against Unsloth's whole GGUF: PPL 2.7829 against 2.7703 (+0.45%), mean KLD 0.0210,
+  99% KLD 0.148, same top token 94.41 ± 0.72%. Unsloth's file is not the released model (NVFP4 and
+  MXFP8 experts), so this is the distance between the two quantizations, not a loss against the
+  original. The model card reports 99.2% of the original's task average for this build (AIME25,
+  GPQA-Diamond, LiveCodeBench v6); that was not checked here.
+- Fork streaming against the fork's whole-GGUF load of the same file (`q8_0` against `f16` KV):
+  prefill mean KLD 0.003618, same top token 97.06%; decode mean KLD 0.003971, 97.26%. That is the
+  same size as with the Unsloth file (0.0039 and 0.0042), so the new expert types stream correctly.
+
+**Server**, fork build. The Unsloth figures are the single run above (files on the external USB
+drive `/Volumes/Data`). The ISTA files were moved to `~/.moeshift/models/inkling-2-mini-rco-gsq-iq3-s/`
+on the internal SSD (GGUF SHA-256 checked, experts re-prepared there and verified byte for byte) and
+measured in three rounds, a fresh server each, after a warmup:
+
+| Measurement | Unsloth UD-Q4_K_XL (external, 1 run) | ISTA GSQ-RCO IQ3_S (internal, 3 rounds) |
+|---|---:|---:|
+| Short prompt: generation | 22.6 tok/s | 23.2–23.5 tok/s (one run 32.2) |
+| Long prompt (6,150 tokens): prompt time | 21.2 s (291 tok/s) | 8.3–8.6 s (713–738 tok/s) |
+| Long prompt: generation | 19.3 tok/s | 22.4–23.8 tok/s |
+| Peak system memory above the start | 8.4 GB | 7.2 GB |
+| Internal SSD read per request after load | — | long 0.65–3.1 GB, short 0.1–0.4 GB |
+
+- Earlier single runs of the ISTA file gave 28.8–30.5 tok/s for some requests, from the external drive
+  and from the internal SSD alike; the repeated runs do not reproduce that, so those were outliers.
+  The cause of the occasional fast run was not investigated.
+- The drive made no measurable difference for the ISTA file: one full request set from each gave the
+  same prompt rates (720 and 711 tok/s for the long prompt) and identical output. The prompt reads
+  are mostly served by macOS's file cache, which holds the 9.5 GB of experts on this 36 GB machine,
+  as the internal SSD's read counters show. A model whose experts do not fit would behave differently.
+- Every request succeeded and every response was identical across runs and drives (the tool call's
+  random ID aside). The arithmetic answer (3 h 10 min) and the tool call (`get_weather`,
+  `{"city":"Vienna"}`) were right; the multi-turn and coding reasoning checked out by hand. Swap
+  unchanged (875 MB).
+- Not separated: how much of the gain over the Unsloth file comes from fewer expert bytes and how
+  much from the IQ kernels against NVFP4; the Unsloth file was not rerun from the internal SSD.
+
+Scripts and results: `/Volumes/Data/moeshift-scratch/ink/` (`e2e-ista/`, `kld/`).
+
+### MoEShift Inkling app
+
+The profile moved into `configs/moeshift.json` (as `inkling-2-mini-rco-gsq-iq3-s`, with `ctx-size`
+131072, `cache-ram` 4096 and quiet logs like the other profiles; the rest as upstream tuned it), and
+the setup wizard and a fourth app, MoEShift Inkling (port 8083), use it. Checks with the built app:
+
+- `--selftest-prepare` from the GGUF on disk into an empty folder: experts extracted and verified, the
+  stripped GGUF written (1.90 GB, as `moeshift experts strip` reports and the app expects).
+- `--selftest-engine` from the model folder holding the original GGUF, and from the prepared folder
+  with the stripped GGUF (with a port switch): the model loaded in 11–19 s, `/v1/messages` and the
+  web chat answered.
+- The stripped GGUF gave output identical to the original GGUF (short prompt, greedy).
+- Not tested: the app's download (the pinned URL serves the expected size and SHA-256) and the
+  window itself.
+
+### Reasoning effort for Inkling (uncommitted)
+
+Inkling's template takes an effort level, not a thinking switch: it adds "Thinking effort level: X"
+with `none` 0.0, `minimal` 0.1, `low` 0.2, `medium` 0.7, `high` 0.9 (the default), `xhigh` and `max`
+0.99. Both model cards say the lowest level does not fully disable reasoning. The server mapped an
+effort only to the thinking switch and a budget, so the template got `none` when thinking was off
+and its 0.9 default otherwise: `low`, `medium` and `high` differed only by their caps.
+
+**Change** (`common/chat.cpp`, `common/chat.h`, `common/chat-auto-parser.h`,
+`tools/server/server-common.cpp`): the effort that decides thinking (the request's or the profile's)
+also reaches the template as `reasoning_effort`, read only by Inkling's chat handler. A
+`chat_template_kwargs.reasoning_effort` still wins, and a request that sets `enable_thinking` or a
+thinking budget itself passes no effort, as before. The budget caps (1,024 and 4,096 tokens for
+`low` and `medium`) are unchanged. Off and `high` render as before.
+
+The 16 checked problems of [reasoning effort](#reasoning-effort), greedy, `max_tokens` 16,384, the
+app profile, effort per request, the previous build and this one running side by side (so times are
+not comparable with other tables):
+
+| Effort | Previous build: correct, output tokens | This build: correct, output tokens | Change in tokens |
+|---|---:|---:|---:|
+| `none` (Off) | not rerun (same template input) | 16/16, 9,551 | — |
+| `low` | 16/16, 10,848 | 16/16, 7,617 | −30% |
+| `medium` | 16/16, 12,380 | 16/16, 10,221 | −17% |
+| `high` | 16/16, 12,380 | 16/16, 12,380 | identical output in all 16 |
+
+- No answer was lost at any level. The budget cap ended thinking in 2 of the 32 capped requests
+  before and 1 after, so the savings come from the model thinking less at the lower levels.
+- Before, `medium` and `high` gave identical output on every problem; now each level differs.
+- Off thinks somewhat more than `low` here (9,551 against 7,617 tokens): Off has no cap, and the
+  model still thinks at level 0.0.
+- These problems are easy for the model (every level 16/16), so they show no quality loss but cannot
+  rank the levels; harder sets such as the card's AIME25 or GPQA-Diamond were not run.
+- Flash Next is unaffected: against the previous build (`main` at `e38be48`), the short prompt, the
+  coding prompt and the coding prompt with `reasoning_effort: low` gave identical output.
+
+Scripts and results: `/Volumes/Data/moeshift-scratch/ink/effq/`, `reg2/`.
+
+**Not tested:** Qwen3.6; Inkling with contexts beyond 6k tokens, the late prefetch, agent workloads,
+and the setup wizard's download path.
+
+## Encoding threads for Inkling (uncommitted)
+
+**Where a generated Inkling token's time goes.** Temporary timers on a copy of the tree (scheduler
+splits, Metal command buffers and the phases of each Metal submit; not in the repository), the app
+profile, 512 generated tokens after `short.json`, averages per decode graph:
+
+| Per token | Measured |
+|---|---:|
+| Total | 43.3–43.7 ms (about 23 tok/s) |
+| GPU busy | 23.6 ms |
+| Graph splits | 49 Metal + 49 CPU (one pair per layer visit) |
+| Nodes encoded | 12,319 (about 250 per visit): 64 per visit on the calling thread, the rest on one more thread |
+| Encoding | 17.1 ms (about 1.4 µs per node) |
+| Expert step (CPU split compute) | 1.4–1.8 ms |
+
+- Each layer visit commits its first 64 nodes, about 120 µs of GPU work, then encodes the other
+  ~187 nodes (about 285 µs) on one thread while the GPU waits. Flash Next's first command buffer
+  holds its shared-expert work instead, and its layers have fewer nodes.
+- Expert reads are not the limit. With all 128 experts per layer kept in the decode windows
+  (`LLAMA_MOE_PROTECTED_SLOTS: 113`) the misses fell from 24–40 to 0–1 per token, but generation
+  went only from 23.8 to 24.5 tok/s, for 6 GB more peak memory. Prefetch off was slower (18.7 tok/s)
+  even then. Output was identical in all of these.
+- With expert reads skipped (timing only), encoding took 4.8 ms per token in one run and 11.8 ms in
+  another, so that mode does not give a reliable bound for this model.
+- For reference, `llama-bench` with the whole model loaded (no streaming): 37.5 tok/s generation,
+  950 tok/s on a 512-token prompt, about 12.7 GB peak above the start.
+
+**Change** (`ggml/src/ggml-metal/ggml-metal.cpp`, `ggml-metal-context.m`, the router, the Inkling
+profile): `env.GGML_METAL_N_CB` sets how many threads (and command buffers) encode the part after the
+first; default 1, as before. The commands of one buffer are not fused with the next one's, so a
+boundary inside a fusable sequence changed the output (2 and 4 threads with even splits diverged from
+1 at a near-tie). Boundaries now move forward to the next matrix multiplication, which no fusion
+includes after its first op; with that, 2 threads gave output identical to 1. The Inkling profile sets 2.
+
+Interleaved, two rounds each, the profiling copy (`PROF_N_CB`, matmul-aligned boundaries), warmup,
+two 512-token generations after `short.json` and `long.json`:
+
+| | 1 thread | 2 threads |
+|---|---:|---:|
+| Inkling: generation after the short prompt | 23.1–23.2 tok/s | **32.1–32.3 tok/s** (+39%) |
+| Inkling: generation after the long prompt | 22.0–26.0 tok/s | 30.1–30.2 tok/s |
+| Inkling: long prompt (6,150 tokens) | 8.56–8.61 s | 8.43–8.58 s |
+| Flash Next: generation after the short prompt | 27.0 tok/s | 26.8–27.0 tok/s |
+| Flash Next: generation after the long prompt | 24.0–24.1 tok/s | 23.9–24.1 tok/s |
+| Flash Next: long prompt | 7.36–7.37 s | 7.36–7.37 s |
+
+- Output identical to 1 thread everywhere. 4 threads gave no more than 2 for Inkling (31.9 tok/s).
+- Flash Next gains nothing, so its profiles keep the default.
+- The repository build through the router with the app profile: Inkling 32.2–32.3 tok/s after the
+  short prompt (23.2–23.5 before), 30.6 after the long prompt (23.8), long prompt 8.47 s (8.62 s),
+  every output identical to the earlier internal-SSD runs. Flash Next against `main` (`e38be48`),
+  three interleaved rounds: 26.75–26.97 against 26.82–26.97 tok/s after the short prompt, 24.88–24.96
+  against 24.90–24.94 on the coding prompt, all 18 responses identical.
+- Memory: one more command buffer per submit; not measurable in the peaks.
+- Not tested: Qwen3.6 with 2 threads (its profile keeps the default, so it is unchanged).
+
+Scripts and results: `/Volumes/Data/moeshift-scratch/ink/prof/` (`tl.py`, `ab.sh`), `ncb/`, `reg3/`.
+
+## Inkling's GPU kernels and the short-convolution fusion (uncommitted)
+
+**Where the GPU time goes.** With encoding hidden (two encoding threads), a generated Inkling token
+took about 31 ms, 23.5 ms of it GPU work. Timers on every kernel (one command buffer per kernel,
+which runs them one after another: 38 ms in total) found no slow kernel: the dense projections, the
+routed experts (about 5.5 ms) and the 201k-token output head (0.75 ms) take time in proportion to
+their size. Counted in normal runs, a decode graph dispatches about 6,100 kernels, 92 per plain
+layer visit and 150 per looped one, after the fusions already in place (SiTU, the three L2 clips,
+the expert sum). Most of the rest are small operations of a few microseconds each:
+
+| Structure (`src/models/inkling2-loop.cpp`) | Kernels each | Per token |
+|---|---:|---:|
+| Loop control (`control()`), looped visits | 11 | about 1,050 |
+| Short convolutions (`convolve()`), 4 per visit | 5: concat with the past inputs, state copy, conv, add, scale | about 960 |
+| Depth mixing (`residual_states()` + `mix()`), 2 per visit and the output | 7 | about 680 |
+| Relative-position bias, 1 per visit | about 11 | about 530 |
+| Gate and up halves copied contiguous for the fused SiTU | 1 | 192 |
+
+**Change** (`ggml/src/ggml-metal/ggml-metal-common.cpp`, `ggml-metal-ops.cpp`, `ggml-metal.metal`,
+`ggml-metal-impl.h`): for one token of one sequence with a 4-tap kernel, the graph optimizer keeps a
+convolution's CONCAT, state CPY, SSM_CONV, residual ADD and SCALE together (the copy must already
+follow the concat; the later nodes move up only when everything they read is computed before it, and
+the copy's write into the cache is tracked for the reorder), and the encoder runs them as one kernel
+(`kernel_inkling_conv_f32`, one thread per channel) with the same arithmetic in the same order. It
+falls back to the separate kernels when a shape, a use count or a memory overlap does not match;
+sharing memory is allowed only where each thread reads its channel before writing it (the new input
+is a transposed view of the residual, whose memory the output may reuse). Other models have no such
+sequence and are unchanged.
+
+Interleaved, two rounds, the app profiles through the router, against the build before the change:
+
+| | Before | After |
+|---|---:|---:|
+| Inkling: generation after the short prompt | 32.3 tok/s | **33.3–33.4 tok/s** (+3.4%) |
+| Inkling: generation after the long prompt | 30.1–30.8 tok/s | 31.2 tok/s |
+| Inkling: long prompt (6,150 tokens) | 8.54–8.67 s | 8.57–8.59 s |
+| Flash Next: generation after the short prompt / after the long one | 26.4 / 23.2 tok/s | 26.4–26.5 / 23.3 tok/s |
+| Flash Next: long prompt | 7.37–7.60 s | 7.38 s |
+
+- Every response identical to the previous build, both models.
+- About 770 fewer kernels per token saved about 1.2 ms, about 1.6 µs each. At that rate the other
+  structures in the table would save about 2.5–3 ms more (+8–10%).
+- `test-llama-archs -a inkling2_loop` still matches the CPU (NMSE 2.2e-7, synthetic weights; it may
+  not run the one-token path); `test-backend-ops -o SSM_CONV` and `-o CONCAT` on Metal pass.
+- Not tested: speculative decoding with Inkling (two-row steps keep the separate kernels), several
+  sequences.
+
+Scripts and results: `/Volumes/Data/moeshift-scratch/ink/prof/` (`k2.py`, the per-kernel and dispatch
+logs), `conv/ab/`.
+
+## More Inkling fusions: loop control, SiTU inputs, query repeat (uncommitted)
+
+Three more of the structures counted above, each with the same arithmetic as before:
+
+- **Loop control tail** (`control()`): `(cur - tanh(f)*cur) + tanh(g)*msg` as TANH, MUL, SUB, TANH,
+  MUL and ADD becomes one kernel (`kernel_inkling_ctrl_f32`, `precise::tanh` as the unary kernel,
+  contraction and reassociation off so each product is rounded before it is added). In the graph the
+  forget branch comes before the gain projection, so the graph optimizer gathers the group at the ADD
+  and moves the other five down to it, when they are read by nothing else and nothing passed over
+  writes into their inputs; it applies to prompt batches as well. About 480 kernels per token fewer.
+- **SiTU inputs:** the one-token expert path copied the gate and up halves of each gate_up product to
+  contiguous tensors for the fused SiTU kernel; the kernel now reads the halves in place (row
+  strides). 192 kernels per token fewer.
+- **Query repeat:** for one token, depth mixing used a REPEAT that only copied the learned query;
+  the score product now reads the query itself. About 97 kernels per token fewer.
+- The graph optimizer's add/norm lookahead now stops at nodes another group has claimed (the
+  convolution's ADD could be taken twice before). Other models' claimed nodes already stopped it.
+- The control pre-scan builds its node index only when a graph has an ADD of a SUB and a MUL: the
+  first version built it for every graph and cost Qwen3.6 about 0.4% in generation.
+
+Interleaved, two rounds, the app profiles through the router, against the build with the
+convolution fusion:
+
+| | Before | After |
+|---|---:|---:|
+| Inkling: generation after the short prompt | 33.3–33.4 tok/s | **34.4–34.5 tok/s** (+3.2%) |
+| Inkling: generation after the long prompt | 31.2–31.6 tok/s | 32.2–32.3 tok/s |
+| Inkling: long prompt | 8.17–8.59 s | 8.44–8.59 s |
+| Flash Next: after the short prompt / after the long one | 26.5–26.7 / 23.5–23.6 tok/s | 26.5–26.7 / 23.5 tok/s |
+
+Against `main` (`e38be48`), with everything from this backport, all responses identical:
+
+| | `main` | This build |
+|---|---:|---:|
+| Qwen3.6 (3 rounds): after the short prompt | 45.28–45.40 tok/s | 45.25–45.53 tok/s |
+| Qwen3.6: after the long prompt | 41.46–41.99 tok/s | 41.76–41.84 tok/s |
+| Qwen3.6: long prompt | 3.08–3.09 s | 3.09 s |
+| Flash Next Coder (2 rounds): after the short prompt | 26.91–27.36 tok/s | 27.38–27.53 tok/s |
+| Flash Next Coder: after the long prompt / long prompt | 24.53–24.80 tok/s / 7.15–7.16 s | 24.87–25.03 tok/s / 7.15 s |
+
+- `test-llama-archs -a inkling2_loop` matches the CPU (NMSE 1.95e-7); `test-backend-ops` ADD, SUB
+  and MUL on Metal pass.
+- Still unfused: depth mixing's norm, products and softmax, and the relative-position bias. A single
+  kernel for either would add up in a different order than the matrix kernels, so it would change
+  output and need a quality comparison.
+
+Scripts and results: `/Volumes/Data/moeshift-scratch/ink/fus/ab/`, `others/`, `pre/`.
+
+## Speculative decoding for Inkling (uncommitted)
+
+The Inkling profile now drafts from repeated text like the Qwen profiles (`spec-type: ngram-simple`,
+one drafted token, `LLAMA_MOE_DECODE_ROWS: 2`). It needed:
+
+- **Rollback of the convolution state.** `llm_arch_supports_rs_rollback` includes `inkling2_loop`,
+  and `convolve()` writes the inputs before each of the last tokens of a multi-token step into the
+  recurrent cache's snapshot planes, as Flash Next's convolution does, so a rejected draft can be
+  rolled back (`llama_memory_recurrent::seq_rm`).
+- **Multi-row decode steps.** The expert fast path took only one row for Inkling; it takes the
+  2-row checks now, and the fused SiTU and L2-clip kernels (which work row by row) apply to every
+  decode step, not only single tokens.
+- **`GGML_METAL_MV_EXACT_ROWS`** (Inkling profile only): mat-vecs of a few rows use the plain kernel,
+  which computes each row as it computes one, instead of the small-batch kernel. Two-row decode
+  against one-row decode, `llama-perplexity` with 1- and 2-token steps, 2 chunks of 512 tokens:
+
+| 2-row steps | Mean KLD against 1-row | Same next token | PPL (1-row 2.995 / 2.978) |
+|---|---:|---:|---:|
+| Before (small-batch kernels, unfused SiTU and clips for 2 rows) | 0.003297 | 97.84 ± 0.64% | 2.979 |
+| Fused SiTU and clips for 2 rows, `GGML_METAL_MV_EXACT_ROWS` | 0.002596 | 99.02 ± 0.44% | 2.983 |
+
+  Two-row steps are still not bit-identical to one-row ones (not found which kernel), so a draft
+  can change the text at a near-tie, as with Flash Next's checks. **Changes output** for requests
+  that draft; the quality difference is the row above (smaller than the `q8_0` KV cache's effect).
+
+**Rollback check.** Reproducing 70 lines of `tools/moe/onboarding.py` with `preset` renamed to `cfg`
+(13 places) drafted 904 tokens and rejected 15, each rejected draft rolled back: the code block was
+identical to the run without drafting, line for line; only the thinking before it differed. A
+corrupted convolution state after a rollback would have broken the code.
+
+**Speed**, the app profile through the router, against the same build without drafting (one run each):
+
+| Request | Without drafting | With drafting | Drafts accepted |
+|---|---:|---:|---:|
+| Reproduce code with a rename | 33.05 tok/s | **39.28 tok/s** (+19%) | 889 of 904 |
+| Reproduce code with one rename (90 lines) | 33.02 tok/s | **42.94 tok/s** (+30%) | 611 of 615 |
+| 512 tokens after `short.json` | 35.02 tok/s | 35.03 tok/s | 0 of 1 |
+| 512 tokens after `long.json` | 33.31 tok/s | 33.25 tok/s | none made |
+
+- Peak system memory above the start 7.7 GB (7.2 GB without drafting).
+- Prose drafts almost nothing (12-token keys), so its speed and output stay as without drafting.
+- Other models: Flash Next against `main`, three interleaved rounds, 26.73–26.82 against 26.69–26.85
+  tok/s after the short prompt and 24.79–24.88 against 24.73–24.93 on the coding prompt, all 18
+  responses identical; Qwen3.6 and Flash Next Coder, one round, identical, 45.14 against 44.94 and
+  27.25 against 26.83 tok/s after the short prompt.
+- `test-llama-archs -a inkling2_loop` matches the CPU.
+- Not tested: the DSpark draft (not loadable yet), more drafted tokens per check (the 21-slot windows
+  of the unlooped visits fit 2 rows of 8 experts), agent workloads.
+
+Scripts and results: `/Volumes/Data/moeshift-scratch/ink/spec/`, `kld/` (`rows.sh`), `reg5/`, `others/`.
+
+## Pre-encoding for Inkling (tried and reverted)
+
+With two encoding threads and the short-convolution fusion, a generated Inkling token took 30.2 ms
+with 22.4 ms of GPU work, the GPU idle about 7.3 ms between layer visits. Timestamps of the CPU
+splits and command buffers (host and GPU clocks share a time base) split one visit's gap:
+
+| Step | µs |
+|---|---:|
+| GPU finishes a visit → the CPU split sees its output | 48 |
+| Expert step | 10 |
+| Encoding before the GPU starts the next visit (its first part is committed early) | about 56 |
+
+**Tried:** G5's design again. Before a CPU split waits for the GPU, the scheduler asked the next
+split's backend to encode it (`ggml_backend_graph_prepare`, looked up by name); Metal encoded the
+command buffers into a second set without committing them, each waiting on a gate event, and the
+compute call only committed them, opening the gate from the host, or from a small command buffer
+waiting for expert reads still running (their ticket values are only set in the CPU split).
+Encoding on the critical path fell from 4.7 to 0.3 ms per token, but the GPU's wake-up on the
+host-signalled gate took about as long: interleaved, three rounds, same binary, output identical,
+generation 33.27–33.41 → 33.51–33.65 tok/s after the short prompt and 31.59–31.61 → 31.76–31.90 after
+the long one (+0.7%), the long prompt 8.56–8.65 against 8.29–8.65 s. Reverted: not worth a second
+command-buffer set, the gate and a scheduler hook every model passes through.
+
+The 49 hand-offs per token, about 110 µs each (5.5 ms), belong to streaming with a CPU expert step
+per layer: the GPU-to-CPU notice and the CPU-to-GPU start stay whichever way the encoding is done.
+
+## Inkling long-context baseline (uncommitted build)
+
+Inkling 2 Mini with its app profile through the router (n-gram drafting, `q8_0` KV cache, 131,072-token
+limit), one fresh router per prompt, two rounds. Prompts of repository sources with three access
+codes planted at 2%, 50% and 95% depth (the L4 prompt builder, sized with Inkling's tokenizer),
+then 256 generated tokens at effort `none` and temperature 0. Memory: the worker's peak footprint and
+the peak system-wide rise above the level before start; SSD: `disk0` reads during the run.
+
+| Context | Prompt | Prompt speed | Generation | Peak footprint | System-wide | SSD read |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1,057 | 1.7–1.8 s | 602–606 tok/s | 34.06–34.19 tok/s | 5.7 GB | +6.5–7.4 GB | ~0 |
+| 8,015 | 10.7–10.8 s | 742–750 tok/s | 33.06–33.23 tok/s | 6.1 GB | +6.4–7.3 GB | ~0 |
+| 16,038 | 22.1–22.4 s | 715–727 tok/s | 32.17–32.25 tok/s | 6.1 GB | +6.3–8.0 GB | ~0 |
+| 32,282 | 48.3 s | 668 tok/s | 30.19–30.34 tok/s | 6.4 GB | +6.8–8.7 GB | 0.1 GB |
+| 64,126 | 115.1 s | 557 tok/s | 26.82–26.90 tok/s | 6.9 GB | +9.3–9.5 GB | 0.1 GB |
+| 96,354 | 203.6–203.9 s | 473 tok/s | 23.91–23.99 tok/s | 9.1 GB | +11.9–12.5 GB | 0.2 GB |
+| 125,398 | 300.5–300.6 s | 417 tok/s | 21.74–21.79 tok/s | 10.1 GB | +13.7 GB | 0.3 GB |
+
+- No swap at any length (877 MB before and after every run).
+- The 9.5 GB of prepared experts stay in the file cache: the SSD read at most 0.3 GB per run (two
+  runs read 1.1 and 2.3 GB, at the same speeds as their repeats; presumably other system activity).
+  A larger decode cache can then only save the copies from the file cache, not SSD reads.
+- The cost of a long context is attention: generation falls from 34 to 21.8 tok/s and prompt speed
+  from about 750 to 417 tok/s between 8k and 125k tokens.
+- Effort `none` still thinks (the model card says the lowest level does not fully disable reasoning),
+  so the 256 tokens were all reasoning; from 8k up it quoted all three codes in every run (at 1k it
+  spent them weighing whether to quote "access codes").
+
+Scripts and results: `/Volumes/Data/moeshift-scratch/ink-ctx/`.
+
+## Exact multi-row steps for Inkling (uncommitted)
+
+Inkling's 2-row steps (speculative checks) differed from 1-row decode by a mean KLD of 0.0026 (99.0% the
+same next token, [above](#speculative-decoding-for-inkling-uncommitted)). Found with a tool that
+prefills a prompt, decodes two tokens as two 1-row steps and, from the saved state, as one 2-row step,
+and compares the named graph tensors of both (`/Volumes/Data/moeshift-scratch/ink-rows/rowdiff.cpp`):
+in layer 0 the attention norm and `Qcur` matched, `Rcur` (the relative-position query) did not, and
+its raw product did. The cause was the fused L2 clip (`kernel_inkling_l2_clip_f32`): it required the
+clip's scale to have the shape of its output, so with one token (scale `[16, 24]`, output
+`[16, 24, 1]`) it fused, and with several the scale broadcasts over the tokens, the fusion was refused
+and the unfused operations rounded differently. It showed only where the clip cuts (`Qcur`'s rows
+stayed under the threshold, so their factor was exactly 1 both ways), from layer 0 on, and grew through
+the 48 visits. The kernel now takes the scale's row count and repeats it over the tokens.
+
+- A 2-row step gives bit-identical logits to two 1-row steps (three prompts, up to 1,868 tokens of
+  context), the step after it is identical, and so is a rejected draft rolled back.
+- `llama-perplexity`, 2 chunks of 512 tokens: 2-row against 1-row steps mean KLD 0 within the logit
+  file's precision (±5e-5 either sign, as between two 1-row runs), 100% the same next token, PPL
+  2.977956 against 2.977952; 1-row decode unchanged.
+- The 8 generation tasks with the app profile: n-gram drafting and n-gram + DSpark gave identical
+  output on all 8, and both matched decoding without drafting on 6. No other model uses the clip fusion.
+- **The 2 others: the attention split.** The decode attention kernel chose its simdgroups per
+  workgroup from the visible cache cells (1 up to 2,048, 2 up to 4,096, then 4), and the cells grow in
+  steps, so the first row of a 2-row step could see one step more than the same token alone and add
+  up its keys in other groups: with a prompt of exactly 2,047 tokens the 2-row step differed by up to
+  0.014 in the logits, at 2,000 and 2,046 not. With the relative bias (only Inkling) it is now always 4:
+  2-row steps exact at 2,047 and 4,095 tokens, the kernel as fast (24–27 µs at 2–2.3k keys, 1,218 µs
+  at 131k), and all 8 tasks identical without drafting, with n-gram and with n-gram + DSpark.
+  **Changes Inkling's output** below 4,096 cells (its single-token decode now adds up as it did beyond
+  them): against the build before, mean KLD 0.0026, 98.6% the same next token, PPL 2.9846 against
+  2.9780 (± 0.22). With it, one task (edit-think) gave a tool call with another tool's arguments, which
+  the server's parser rejects (HTTP 500), in all three modes; DSpark had produced the same kind of call
+  before the clip fix.
+
+## Inkling at long context: where decode time goes (uncommitted build)
+
+Per-kernel GPU time of decode (profiling build, one command buffer per kernel, so fusions off and the
+absolute times high), no drafting, 108 tokens after 8k and after 125k tokens of context:
+
+| | After 8k | After 125k |
+|---|---:|---:|
+| Kernel sum per token | 39.3 ms | 54.6 ms |
+| Flash attention | 1.95 ms | 13.93 ms |
+| Relative bias materialized for every key (`kq_b` CONT), its lookup (GET_ROWS) and copies | 1.3 ms | 4.4 ms |
+| Experts, matrix products, norms | about the same | |
+
+Attention is 78% of the growth. Inkling's attention cannot use the grouped-heads kernel
+(`GGML_METAL_FA_GROUP_HEADS`: 256-wide `f16` caches with one mask for all heads; Inkling has 128-wide
+`q8_0` caches, the relative bias folded into a mask per head, and sinks), so each query head reads its
+KV head's cache (about 272 MB per full-attention visit and token at 125k) separately, three times per
+KV head. Scripts: `/Volumes/Data/moeshift-scratch/ink-ctx/prof/` (`k2.py` in `ink/prof`).
+
+**Tried and reverted: grouped heads and wider workgroups.** The grouped-heads kernel extended to
+Inkling's layout (128-wide, groups of 3, a mask per head, sinks; same results within the logit file's
+precision) did not help, nor did an `f16` cache. App profile through the router, 256 tokens after the
+prompt, one run each:
+
+| KV cache | Heads | After 32k | After 125k | Prompt at 125k | Peak footprint at 125k |
+|---|---|---:|---:|---:|---:|
+| `q8_0` | regular | 29.81 tok/s | 21.87 tok/s | 417 tok/s | 10.1 GB |
+| `q8_0` | grouped | 29.35 | 21.39 | 417 | 10.1 GB |
+| `f16` | regular | 30.40 | 21.79 | 435 | 12.4 GB |
+| `f16` | grouped | 30.01 | 20.75 | 429 | 12.4 GB |
+
+The `f16` cache's 2.3 GB more also came out of the file cache: those runs read 3–25 GB from the SSD,
+the `q8_0` runs under 1 GB. The kernel alone (`test-backend-ops` perf with Inkling's shapes: 8 KV heads
+times 3, 128-wide, one query, sinks, a mask per head, `/Volumes/Data/moeshift-scratch/ink-fa/`):
+
+| Keys | `q8_0` | `f16` |
+|---:|---:|---:|
+| 8,192 | 72 µs | 52 µs |
+| 32,768 | 314 µs | 315 µs |
+| 131,072 | 1,226 µs | 1,276 µs |
+
+At 131k keys `q8_0` moves its 285 MB of keys and values at about 230 GB/s and `f16` twice the bytes in
+the same time, at 1.3 TFLOPS of matrix work: neither bandwidth nor arithmetic bounds it, and a shared or
+per-head mask costs the same. Up to 32 simdgroups per workgroup instead of 4 changed it by ±3% (the
+reduction allows at most 32 workgroups per head).
+
+**Kept: the relative bias inside the decode kernel.** Decode built a dense mask for every token:
+the bias table looked up for every cached key and head (`ggml_get_rows`), added to the causal mask
+and converted to `f16`, `n_kv x n_head` values per full-attention visit, which the single-query
+kernel then read. The tiled (prompt) kernel already read the compact bias, the per-head table and the
+bucket of each key (`GGML_METAL_FA_REL_TABLE`, `GGML_METAL_FA_REL_POS`); the single-query kernel now
+does too (`FC_flash_attn_ext_vec_has_relative`), adding `table[bucket]` to the mask of each visible
+key and rounding as the dense mask did (`half(bias + mask)`). App profile, one run each:
+
+| | Before | After |
+|---|---:|---:|
+| Generation after 125,398 tokens | 21.87 tok/s | **24.91 tok/s** (+14%) |
+| Generation after 32,282 tokens | 29.81 tok/s | 31.21 tok/s (+5%) |
+| The 8 generation tasks (2–3k tokens of context) | 33.34–43.38 tok/s | 35.09–45.07 tok/s (+3–5%) |
+| Prompt at 125k, peak footprint | 417 tok/s, 10.1 GB | 416 tok/s, 10.1 GB |
+
+Same output: all 8 tasks byte-identical to the build before, and `llama-perplexity` with 1- and 2-token
+steps the same as the dense mask (PPL 2.977956, 100% the same next token). Only Inkling has a relative
+table; the other models' decode kernels are compiled without it.
+
+## DSpark drafting for Qwen3.6 (uncommitted)
+
+The Qwen3.6 profile now drafts in two ways: from repeated text first (`ngram-simple`, as before),
+and otherwise with a DSpark draft model, Red Hat's `Qwen3.6-35B-A3B-speculator.dspark` (Apache
+2.0) as converted by `Anbeeld/Qwen3.6-35B-A3B-DSpark-GGUF` (Q4_K_M, 0.57 GB, revision `c906bdd`).
+DSpark drafts from the target's hidden states at layers 2, 10, 20, 30 and 37: one or two tokens,
+the second only when its confidence head gives it at least 0.5 (`spec-draft-p-min`). Background on
+the draft designs: [draft models](docs/draft-models.md).
+
+```json
+"spec-type": "ngram-simple,draft-dspark", "spec-draft-model": ".../Qwen3.6-35B-A3B-DSpark-Q4_K_M.gguf",
+"spec-draft-n-max": 2, "spec-draft-p-min": "0.5",
+env: "LLAMA_MOE_DECODE_ROWS": 3, "LLAMA_MOE_DECODE_WINDOW": 18, "LLAMA_DFLASH_SHARE_EMBD": 1
+```
+
+**Code.**
+
+- **Reduced draft vocabulary.** The draft has its own token embedding and a head over 32,000 of
+  the 248,320 tokens, with `d2t` giving each one's target id (absolute ids here; EAGLE3-style
+  offsets also accepted). `src/models/dflash.cpp` loads them, chains the Markov head through `d2t`,
+  and scatters the logits into the full vocabulary (-inf elsewhere); `src/llama-model.cpp` reads
+  `d2t` after loading. Drafts that use the target's head load as before.
+- **Sliding-window masks.** The draft's layers all use sliding-window attention; its KV-injection
+  pass stores K/V without attending, and `llm_graph_input_attn_kv_iswa::set_input` now skips the
+  unallocated masks, as the non-SWA input already did (it aborted before).
+- **Small draft batches.** DFlash/DSpark draft contexts take 64-token microbatches instead of 512
+  (`tools/server/server-context.cpp`); see memory below.
+- **`LLAMA_DFLASH_SHARE_EMBD=1`** skips the draft's token embedding and reads the target's. The
+  draft's Q8_0 table is byte for byte the target's (SHA-256 of the 540 MB tensor data), so the Q8_0
+  draft computes the same; the Q4_K_M draft then uses the Q8_0 table instead of its own Q4_K one.
+- **`LLAMA_SPEC_PROF=1`** (worker environment, diagnostics) prints the draft's per-step timings.
+
+**Why a wide check does not pay here.** With the draft alone and windows widened so that every
+check stays in the decode phase, against the n-gram profile (one run each, first round):
+
+| Draft | Window | Generation, 8 tasks | Peak footprint |
+|---|---|---:|---:|
+| n-gram, 1 token (profile) | 18 slots | 34.4–40.9 tok/s | 6.6 GB |
+| DSpark, 4 tokens | 40 | 20.7–36.8 tok/s | 11.8 GB |
+| DSpark, 8 tokens | 72 | 13.9–24.3 tok/s | 15.7 GB |
+| n-gram, 1 token | 72 | 30.8–41.3 tok/s | 12.7 GB |
+
+On Qwen3.6 a 2-row check costs about 1.8 times a 1-row step (about 42 against 24 ms; each row
+brings its own experts), so a drafted token pays only when accepted well over half the time.
+DSpark's acceptance falls fast with position: 8 drafted tokens were accepted about as often as 4
+(588 against 571 on the config task). With the draft model's default 512-token batches, 8-token
+drafts in the 18-slot windows left the decode phase and ran at 3.5–5.6 tok/s.
+
+**The overhead was memory, not compute.** Loaded but never confident enough to draft
+(`spec-draft-p-min: 1.5`), the draft cost 13–20% of generation with identical output. Its own steps
+take about 0.35 ms per check (encode and K/V injection) plus 1.6 ms per draft attempt; the rest was
+the target reading more experts from the SSD, because the draft's 1.5–2.5 GB came out of the file
+cache. Internal SSD reads over the same three requests (worker started directly, short, story and
+whole-file):
+
+| Worker | SSD read | Story | Whole file |
+|---|---:|---:|---:|
+| No draft | 87 GB | 45.2 tok/s | 41.6 tok/s |
+| Draft loaded, 512-token draft batches | 132 GB | 39.9 | 36.6 |
+| 64-token draft batches | 114 GB | 40.4 | 38.3 |
+| and the shared embedding table | 105 GB | 40.8 | 39.8 |
+
+**Result.** Two interleaved rounds through the router, the 8 generation tasks of the A1 profile
+work (`config`, edits, explanation, story, summary, files), against the n-gram profile:
+
+| Task | n-gram profile | + DSpark, Q8_0 draft | + DSpark, Q4_K_M draft |
+|---|---:|---:|---:|
+| summary | 40.4 tok/s | 46.9 (+16%) | 46.8 (+16%) |
+| explain-quote | 37.2 | 42.2 (+13%) | 41.8 (+12%) |
+| edit-think | 38.5 | 43.0 (+12%) | 42.1 (+9%) |
+| config | 41.8 | 46.4 (+11%) | 46.8 (+12%) |
+| story | 40.9 | 45.4 (+11%) | 45.8 (+12%) |
+| whole-file | 41.0 | 42.2 (+3%) | 43.2 (+5%) |
+| rewrite-fn | 39.4 | 40.5 (+3%) | 41.0 (+4%) |
+| edit-call | 36.8 | 37.6 (+2%) | 37.8 (+3%) |
+| Prompts, 15.5k tokens in all | 15.9 s | 17.8 s | 18.0 s |
+| Peak footprint / system memory rise | 6.6 / 11.5–12.2 GB | 8.7 / 14.0–14.2 GB | 8.5 / 13.4–13.5 GB |
+
+- n-gram drafts were accepted 98% of the time (2,124 of 2,194 tokens), DSpark's 73% (1,923 of 2,653).
+- Prompts are about 12% slower: the draft takes the target's features 64 tokens at a time and the
+  target copies five layers' inputs out. Not optimized yet.
+- The profile uses the Q4_K_M draft: as fast within noise, 0.2 GB less memory, smaller download.
+- Run-to-run variation is large on this machine: the first round of the n-gram profile was up to
+  10% slower than the later ones, so only interleaved rounds are compared here.
+
+**Quality. Changes output** on requests that draft: 7 of 9 answers identical to the n-gram profile
+(edit-think and summary differ). 3-row checks against 1-row decode, `llama-perplexity` with 1-,
+2- and 3-token steps, 2 chunks of 512 tokens, the profile's settings:
+
+| Steps | Mean KLD against 1-row | Same next token | PPL (1-row 4.4823) |
+|---|---:|---:|---:|
+| 2 rows (the n-gram profile's checks) | 0.000204 | 99.61 ± 0.28% | 4.4807 |
+| 3 rows (this profile's checks) | 0.000220 | 99.61 ± 0.28% | 4.4800 |
+
+Both are about a tenth of Inkling's 2-row difference.
+
+**Other models.** Their profiles load no draft model. Against the staged tree before these changes
+(built with the same options), interleaved, warmup, `short.json` twice and the coding prompt; every
+response identical to the previous build:
+
+| Profile | Rounds | After `short.json`, previous / this build | Coding prompt |
+|---|---:|---|---|
+| Flash Next | 3 | 25.81–26.41 / 25.99–26.49 tok/s | 23.63–24.43 / 24.29–24.44 |
+| Flash Next Coder | 2 | 26.88–27.38 / 27.12–27.44 | 24.97–25.77 / 25.50–25.69 |
+| Inkling 2 Mini | 2 | 34.61–34.71 / 34.66–34.71 | 34.42–34.71 / 34.80 |
+| Qwen3.6, n-gram profile | 2 | 45.18–45.47 / 45.26–45.51 | 40.95–40.99 / 40.88–41.03 |
+
+**Apps and setup.** The A3B app and `moeshift` first-run setup download the draft into the model
+folder (pinned revision, SHA-256 checked). An A3B install prepared before this fetches it in the
+background on the next start and uses it from the start after. Until the draft is there, the
+profile falls back to the n-gram settings above (`NO_DRAFT` in `tools/moe/onboarding.py`,
+`ConfigWriter.withoutDraft` in the apps).
+
+Not tested: agent workloads and long contexts (the draft's attention window is 2,048 tokens),
+3-token drafts, the DSpark drafts for Flash Next (needs a converter) and Inkling (needs a port).
+Scripts and results: `/Volumes/Data/moeshift-scratch/a3b-ds/` (`mkcfg.py`, `run.sh`, `prof/`,
+`kld/rows.sh`, `reg/`).
+
+## DSpark drafting for Inkling (uncommitted)
+
+The Inkling profile now drafts as Qwen3.6's does: from repeated text first, otherwise with a DSpark
+draft, ISTA-DASLab's `dspark-Inkling-2-Mini-Q8_0.gguf` (0.40 GB, in the model's repository at the
+pinned revision), one token at a time:
+
+```json
+"spec-type": "ngram-simple,draft-dspark", "spec-draft-model": ".../dspark-Inkling-2-Mini-Q8_0.gguf",
+"spec-draft-n-max": 1, "spec-draft-p-min": "0.4"
+```
+
+**Port** (from llama.cpp b12720, commit `33aeb17` "Inkling 2 DSpark support", greedy drafting only;
+the reference build and its source are in `/Volumes/Data/moeshift-scratch/ink-ds/ref/`):
+
+- The target exposes the input of every layer visit and the final hidden state
+  (`res->t_layer_inp`, visits 0–47 and 48 in `src/models/inkling2-loop.cpp`); the draft reads visits
+  5, 23 and 41 and the final state, so the extraction table has one entry more than the layers.
+- The draft takes those features raw (no `fc` encoder): each layer mixes them (`ctx_mix`,
+  `ctx_norm`) into its own context K/V (`attn_k_ctx`, `attn_v_ctx`), and the same mix with
+  `markov_ctx_mix` is the context state of each token, which the injection returns as its pre-norm
+  output and the drafter keeps for the last `block_size + 1` positions.
+- Its block is [anchor, mask 1, ...]: the anchor's normed token embedding, then learned mask
+  embeddings; slot 0 is a bonus anchor (`dflash.sample_from_anchor = false`), drafts start at slot 1.
+  All block queries use the anchor's sliding-window mask row (`block_uniform`, as the draft was
+  trained; new `set_input_kq_mask` argument, default off).
+- The Markov head is recurrent: a gated state over the block from [state, `markov_w1[prev]`,
+  hidden, context state of the token before the block] (`joint_proj`), then `markov_w2` with a bias;
+  the biased logits are softcapped (30). The lm head is the target's (padded rows dropped).
+- No confidence head: `spec-draft-p-min` gates on the draft's own probability of its token
+  (`common_speculative_impl_draft_dflash::top_prob`, a softmax over the 201,024 logits on the CPU).
+
+The port drafts like the reference. Acceptance of 1-token drafts, greedy, effort `none`, 400 tokens,
+four prompts: llama.cpp b12720 53%, 57%, 81%, 86%; this port 51%, 54%, 74%, 90% (different builds of
+the target give slightly different text).
+
+**Result.** Two interleaved rounds through the router, the 8 generation tasks, against the n-gram
+profile:
+
+| Task | n-gram | + DSpark, gate 0.4 | + DSpark, gate 0.6 |
+|---|---:|---:|---:|
+| edit-think | 37.3 tok/s | 41.9 (+12.4%) | 41.2 (+10.5%) |
+| explain-quote | 35.2 | 39.4 (+11.9%) | 39.1 (+11.1%) |
+| rewrite-fn | 38.0 | 42.0 (+10.5%) | 42.5 (+11.9%) |
+| edit-call | 37.8 | 41.7 (+10.5%) | 41.7 (+10.4%) |
+| whole-file | 40.3 | 44.1 (+9.5%) | 44.0 (+9.1%) |
+| summary | 34.7 | 36.1 (+3.9%) | 35.4 (+2.1%) |
+| config | 43.4 | 44.8 (+3.1%) | 44.8 (+3.1%) |
+| story | 35.7 | 36.3 (+1.7%) | 36.1 (+1.0%) |
+| Peak footprint | 7.8 GB | 8.6 GB | 8.6 GB |
+
+- The n-gram profile's speeds were within 0–1.3 tok/s between the rounds. Gate 0.4 averages +7.9%
+  over the tasks, 0.6 +7.4%; 0.8 was slower on prose (one round).
+- **Same output** as the n-gram profile, byte for byte, on all 8 tasks in both rounds (2-row checks
+  are exact, [above](#exact-multi-row-steps-for-inkling-uncommitted)).
+- Memory: 0.8 GB more footprint (the draft's weights, cache and compute buffers). System-wide rise
+  8.3–9.0 against 11.0–11.5 GB in these rounds; a first round had shown 3.4 GB more, the clean ones
+  0.2 GB, so that measure varies here. The experts stayed in the file cache.
+- Before the clip fix, DSpark changed Inkling's output and twice produced a tool call the server
+  could not parse; with it, none.
+
+**At the model's default sampling.** The tests above are greedy; the GGUF's sampling defaults, which
+the server applies to requests that set none (the apps set none), are temperature 1.0 and top-k 50.
+The 8 tasks without those fields, two rounds each (sampled answers differ between runs), tok/s:
+
+| Task | No drafting | n-gram | n-gram + DSpark |
+|---|---:|---:|---:|
+| config | 34.1 | 43.4 (+27%) | 42.7 (+25%) |
+| edit-think | 34.0 | 38.1 (+12%) | 42.9 (+26%) |
+| edit-call | 34.5 | 38.9 (+13%) | 42.6 (+24%) |
+| rewrite-fn | 34.8 | 37.0 (+6%) | 42.9 (+23%) |
+| whole-file | 34.3 | 38.7 (+13%) | 41.8 (+22%) |
+| explain-quote | 34.7 | 35.1 (+1%) | 40.4 (+16%) |
+| story | 35.8 | 36.0 (+1%) | 36.4 (+2%) |
+| summary | 34.8 | 34.8 (0%) | 34.2 (−2%) |
+| Mean | | +9.2% | +17.1% |
+
+DSpark's drafts were accepted about as often as when greedy (86–88% on the edits and files, 81% on
+explain-quote, 58–59% on story and summary): with the 0.4 gate it drafts the tokens the target, even
+sampling, almost always picks. Sampled text repeats its context less exactly, so n-gram drafting gains
+less than when greedy and DSpark fills the gap. Upstream's probabilistic drafting (in-graph sampling
+of the drafts, rejection sampling) was not ported; with these acceptance rates there is little to gain.
+
+**Apps and setup.** The Inkling app and `moeshift` setup download the draft like the A3B app's
+(SHA-256 checked, background download for earlier installs, n-gram fallback until it is there).
+
+**Other models.** This section's changes and the two before it (exact multi-row clip, relative bias in
+the decode kernel), against the build before them (same options), interleaved, warmup, `short.json`
+twice and the coding prompt; every response identical:
+
+| Profile | Rounds | After `short.json`, previous / this build | Coding prompt |
+|---|---:|---|---|
+| Flash Next | 3 | 25.47–25.92 / 25.66–26.03 tok/s | 23.81–23.99 / 23.72–23.93 |
+| Flash Next Coder | 2 | 26.93–27.46 / 27.15–27.24 | 24.38–25.11 / 25.43–25.56 |
+| Inkling 2 Mini, drafting off | 2 | 34.66–34.79 / 35.75–35.89 | 33.90–34.16 / 35.10–35.13 |
+| Qwen3.6, n-gram profile | 2 | 45.22–45.53 / 45.20–45.30 | 39.49–39.52 / 39.42–39.51 |
+
+(Before the fixed attention split for Inkling, [above](#exact-multi-row-steps-for-inkling-uncommitted),
+which changes Inkling's output below 4,096 cells; the other models' kernels are unchanged by it.)
+
+**Two drafted tokens.** A 3-row check needs 24 slots in the narrowest window, which held 21 (12 +
+3 prefetch + 6 protected; the protected cache requires window 12), so with 9 protected slots, or
+prediction depth 6. Greedy, two interleaved rounds each, against 1-token drafts at gate 0.4 (tok/s
+for that, changes for the others); all variants gave identical output on every task:
+
+| Task | 1 token | 1 token, 9 protected | 2, 9 protected, gate 0.4 | 2, 9 protected, gate 0.6 | 2, 9 protected + depth 6, gate 0.4 |
+|---|---:|---:|---:|---:|---:|
+| config | 43.7 | +2.4% | +18.9% | +18.6% | +22.1% |
+| whole-file | 43.6 | +3.8% | +14.4% | +12.3% | +15.7% |
+| rewrite-fn | 42.6 | +1.7% | +10.6% | +10.5% | +11.9% |
+| edit-think | 42.7 | +1.5% | −0.7% | +10.7% | +3.1% |
+| edit-call | 42.2 | +1.5% | +1.6% | +7.1% | +9.9% |
+| explain-quote | 39.5 | +1.8% | +6.5% | +7.5% | +8.9% |
+| summary | 35.0 | +1.8% | +0.8% | −0.3% | +2.3% |
+| story | 34.9 | +1.8% | −3.6% | −1.3% | −2.0% |
+| Mean | | +2.0% | +6.1% | +8.1% | +9.0% |
+| Peak footprint | 8.5 GB | 9.0 GB | 9.0 GB | 9.0 GB | 9.5 GB |
+
+(The "1 token, 9 protected" column is from the first of the two comparisons, against the same
+1-token runs.) With depth 6 instead of 9 protected slots, two drafted tokens gained only 1.6%. At the
+default sampling (temperature 1.0, top-k 50), two rounds against 1 token at 0.4: 9 protected with gate
+0.6 +6.7% (config +20%, whole-file +18%, explain-quote +15%, edit-think +7%, summary −6%, story −3%),
+and with depth 6 as well +9.8% (summary −5%), for 0.5 and 0.9 GB more footprint. The profile uses two
+drafted tokens, gate 0.6 and 9 protected slots. Without the draft it falls back to n-gram drafting and
+2-row checks, keeping the 9 protected slots (+2% with 1-token drafts).
+
+Not tested: agent workloads, long contexts with the draft.
+Scripts and results: `/Volumes/Data/moeshift-scratch/ink-ds/` (`run/mkcfg.py`, `run/run.sh`,
+`refrun/`).
 
 ## Not tested
 

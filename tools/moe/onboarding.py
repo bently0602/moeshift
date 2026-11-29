@@ -32,6 +32,16 @@ import experts
 
 
 @dataclass(frozen=True)
+class Draft:
+    """A speculative draft model the profile loads (spec-draft-model), pinned to the tested file."""
+    repo: str
+    revision: str
+    file: str
+    size: int
+    sha256: str
+
+
+@dataclass(frozen=True)
 class Preset:
     alias: str
     quantization: str
@@ -41,6 +51,9 @@ class Preset:
     expert_bytes: int
 
     total_gb: int
+    template: str | None = None
+    revision: str = "main"
+    draft: Draft | None = None
 
 
 TEMPLATE = Path(__file__).resolve().parents[2] / "moeshift.json"
@@ -50,10 +63,26 @@ PRESETS = (
            "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF", "qwen4exp",
            ((f"IQ3_XXS/{FLASH}-00001-of-00002.gguf", 47_039_860_096),
             (f"IQ3_XXS/{FLASH}-00002-of-00002.gguf", 28_800_138_432)), 42_912_972_800, 120),
+    Preset("inkling-2-mini-rco-gsq-iq3-s", "IQ3_S",
+           "ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF", "inkling2_loop",
+           (("Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf", 11_425_259_648),), 9_523_298_304, 22,
+           revision="f0da1097633dd7c2f5733e4077cff861be122245",
+           draft=Draft("ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF", "f0da1097633dd7c2f5733e4077cff861be122245",
+                       "dspark-Inkling-2-Mini-Q8_0.gguf", 404_128_576,
+                       "7cca0010feae71c25c8530b202e05fd9d1eae09f635ae4f5f31b9f20470e8c48")),
     Preset("qwen-3.6-35b-a3b-q6-xl", "UD-Q6_K_XL",
            "unsloth/Qwen3.6-35B-A3B-GGUF", "qwen35moe",
-           (("Qwen3.6-35B-A3B-UD-Q6_K_XL.gguf", 31_843_777_504),), 29_154_607_104, 61),
+           (("Qwen3.6-35B-A3B-UD-Q6_K_XL.gguf", 31_843_777_504),), 29_154_607_104, 62,
+           draft=Draft("Anbeeld/Qwen3.6-35B-A3B-DSpark-GGUF", "c906bddc2f2177c7881fe1bdd0d8db77cb5cd1a7",
+                       "Qwen3.6-35B-A3B-DSpark-Q4_K_M.gguf", 569_584_128,
+                       "16b60f4f9070f6bcee55c1f74db8abfd622374298fa8f01d4f5469559bcf3fa8")),
 )
+
+# A profile whose draft model is missing falls back to drafting from repeated text alone, the
+# settings measured before the draft (MACM5MAX36GB.md, DSpark drafting for Qwen3.6 and for Inkling).
+NO_DRAFT = {"args": {"spec-type": "ngram-simple", "spec-draft-n-max": 1, "spec-draft-model": None,
+                     "spec-draft-p-min": None},
+            "env": {"LLAMA_MOE_DECODE_ROWS": 2, "LLAMA_MOE_DECODE_WINDOW": 12, "LLAMA_DFLASH_SHARE_EMBD": None}}
 
 
 def heading(text):
@@ -244,7 +273,7 @@ def direct_download(url, target, size, check=None):
     partial.rename(target)
 
 
-def hf_download(hf, repo, remote, stage, size):
+def hf_download(hf, repo, remote, stage, size, revision):
     # hf-xet reports reconstructed bytes and transfer speed on separate terminal rows.
     # Use completed file bytes for the ETA, independent of compression or cache hits.
     master, slave = pty.openpty()
@@ -257,7 +286,7 @@ def hf_download(hf, repo, remote, stage, size):
     with os.fdopen(master, encoding="utf-8", errors="replace") as output, os.fdopen(slave, "wb") as terminal:
         # A fresh PTY has zero columns. Give hf room to render byte counts.
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 120, 0, 0))
-        with subprocess.Popen([hf, "download", repo, remote, "--local-dir", str(stage)],
+        with subprocess.Popen([hf, "download", repo, remote, "--revision", revision, "--local-dir", str(stage)],
                               stdout=terminal, stderr=terminal, env=env) as child:
             terminal.close()
             try:
@@ -335,7 +364,7 @@ def download(preset, folder):
                     marker.touch()
                 if stage.is_symlink() or not marker.is_file():
                     raise ValueError(f"Cannot use an existing unmanaged folder for hf: {stage}")
-                if hf_download(hf, preset.repo, remote, stage, size):
+                if hf_download(hf, preset.repo, remote, stage, size, preset.revision):
                     downloaded = stage / remote
                     validate_shard(downloaded, preset, i)
                     downloaded.rename(target)
@@ -347,7 +376,7 @@ def download(preset, folder):
                 # hf and HTTPS partials have different formats. Retain the hf cache for a later retry.
                 check_space(folder, sum(s for _, r, s in pending if not (folder / Path(r).name).exists())
                             + (0 if (folder / "experts").exists() else preset.expert_bytes))
-            direct_download(f"https://huggingface.co/{preset.repo}/resolve/main/{remote}?download=true",
+            direct_download(f"https://huggingface.co/{preset.repo}/resolve/{preset.revision}/{remote}?download=true",
                             target, size, lambda part: validate_shard(part, preset, i))
 
 
@@ -375,6 +404,56 @@ def checking_experts():
         stopped.set()
         animation.join()
         print("\r\033[K", end="", flush=True)
+
+
+def sha256_of(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as f:
+        while block := f.read(1 << 24):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def fetch_draft(preset, folder, online):
+    """The preset's draft model in the model folder, downloaded if needed; None if unavailable."""
+    draft = preset.draft
+    target = folder / draft.file
+
+    def check(path):
+        if path.stat().st_size != draft.size or sha256_of(path) != draft.sha256:
+            raise ValueError(f"{draft.file} does not match the tested draft model.")
+
+    if target.is_file():
+        try:
+            check(target)
+            return target
+        except ValueError as exc:
+            print(f"Cannot use {target}: {exc}")
+            return None
+    if not online:
+        return None
+    print(f"Downloading the draft model {draft.file} ({draft.size / 1e9:.2f} GB) for faster replies", flush=True)
+    try:
+        check_space(folder, draft.size)
+        direct_download(f"https://huggingface.co/{draft.repo}/resolve/{draft.revision}/{draft.file}?download=true",
+                        target, draft.size, check)
+    except (ValueError, OSError, HTTPException) as exc:
+        print(f"Could not download the draft model ({exc}); drafting from repeated text only.")
+        return None
+    return target
+
+
+def apply_draft(profile, draft_path):
+    """Point the profile at its draft model, or fall back to n-gram drafting without one."""
+    if draft_path is not None:
+        profile["args"]["spec-draft-model"] = str(draft_path)
+        return
+    for section, values in NO_DRAFT.items():
+        for key, value in values.items():
+            if value is None:
+                profile[section].pop(key, None)
+            else:
+                profile[section][key] = value
 
 
 def prepare(preset, model, folder):
@@ -474,7 +553,7 @@ def wizard(config_path, repair):
         original = config_path.read_bytes()
     elif config_path.exists():
         raise ValueError("A configuration already exists. Run moeshift again.")
-    config = json.loads(TEMPLATE.read_text())
+    default_config = json.loads(TEMPLATE.read_text())
     while True:
         heading("01 / 03    Choose your model")
         online = can_resolve()
@@ -488,13 +567,14 @@ def wizard(config_path, repair):
         if selection == len(PRESETS) + 1:
             continue
         if selection == len(PRESETS):
-            save_config(config_path, config, original)
+            save_config(config_path, default_config, original)
             heading("✓  Configuration created")
             print(f"Configuration file: {config_path}")
             print("Manual setup guide: https://github.com/davide-troiani/moeshift/blob/main/configs/README.md")
             print("Set model and moe-experts in your profile, save the file, then run moeshift.")
             return False
         preset = PRESETS[selection]
+        config = json.loads(TEMPLATE.with_name(preset.template).read_text()) if preset.template else default_config
         folder = Path.home() / ".moeshift/models" / preset.alias
         folder.mkdir(parents=True, exist_ok=True)
         model = select_source(preset, folder, online)
@@ -504,6 +584,8 @@ def wizard(config_path, repair):
     dest = prepare(preset, model, folder)
     profile = config["models"][preset.alias]
     profile["args"].update({"model": str(model), "moe-experts": str(dest)})
+    if preset.draft is not None:
+        apply_draft(profile, fetch_draft(preset, folder, online))
     config["models"] = {preset.alias: profile}
     save_config(config_path, config, original)
     print(f"Configuration saved to {config_path}\nStarting the local server…", flush=True)

@@ -6,6 +6,10 @@ model on one machine:
 - **Model:** Qwen 3.8 Flash Next, ISTA-DASLab GSQ-RCO IQ3_XXS (GGUF plus prepared experts).
 - **Second model:** Qwen3.6-35B-A3B, unsloth UD-Q6_K_XL, for its own app. Changes for it are
   welcome when they do not make Flash Next slower or change its output.
+- **Third model:** Inkling 2 Mini, ISTA-DASLab GSQ-RCO IQ3_S (GGUF plus prepared experts), for its
+  own app, and an active optimization target. Changes for it must not regress the other models:
+  Flash Next, Flash Next Coder and Qwen3.6 must stay as fast and keep their output, verified against
+  the previous build.
 - **Machine:** Mac Studio, Apple M5 Max, 36 GB unified memory, 512 GB internal SSD.
 
 Changes may specialize for these models and this machine. Other models, chips and platforms are not

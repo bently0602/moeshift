@@ -254,6 +254,13 @@ struct llama_layer {
     struct ggml_tensor * attn_q_norm_b   = nullptr;
     struct ggml_tensor * attn_k_norm     = nullptr;
     struct ggml_tensor * attn_k_norm_b   = nullptr;
+
+    // per-layer context K/V from mixed target features (Inkling2 DSpark draft)
+    struct ggml_tensor * dflash_ctx_mix         = nullptr;
+    struct ggml_tensor * dflash_ctx_norm        = nullptr;
+    struct ggml_tensor * dflash_wk_ctx          = nullptr;
+    struct ggml_tensor * dflash_wv_ctx          = nullptr;
+    struct ggml_tensor * dflash_attn_k_ctx_norm = nullptr;
     struct ggml_tensor * attn_out_norm   = nullptr;
     struct ggml_tensor * attn_out_norm_b = nullptr;
     struct ggml_tensor * attn_q_a_norm   = nullptr;
@@ -617,6 +624,16 @@ struct llama_model {
     struct ggml_tensor * dspark_markov_w2   = nullptr;
     struct ggml_tensor * dspark_conf_proj   = nullptr;
     struct ggml_tensor * dspark_conf_proj_b = nullptr;
+    // Inkling2 DSpark: recurrent Markov head, its context mix, and the block's mask embeddings
+    struct ggml_tensor * dspark_markov_w2_b     = nullptr;
+    struct ggml_tensor * dspark_joint_proj      = nullptr;
+    struct ggml_tensor * dspark_joint_proj_b    = nullptr;
+    struct ggml_tensor * dspark_markov_ctx_mix  = nullptr;
+    struct ggml_tensor * dspark_markov_ctx_norm = nullptr;
+    struct ggml_tensor * dspark_mask_embd       = nullptr;
+    // DSpark drafts with their own reduced vocabulary (d2t): draft vocabulary index -> target token
+    // id, read from d2t after loading
+    std::vector<int32_t> dspark_draft_ids;
 
     // unified vector to store target-model extracted layer ids in eagle3, dflash, etc.
     std::vector<int32_t> target_layer_ids;
@@ -705,6 +722,8 @@ struct llama_model {
     int32_t moe_prefetch_slots() const;
     /// experts 里的 MoE 层数（用于算 base 容量）。
     int32_t moe_experts_layer_count() const;
+    int moe_physical_layer(int il) const;
+    const std::vector<llama_layer> & moe_slot_layers() const;
 
     const llama_moe_experts_entry * moe_experts_entry(const char * tensor_name) const;
 
@@ -755,6 +774,7 @@ struct llama_model_base : public llama_model {
     virtual ~llama_model_base() = default;
 
     ggml_tensor * create_tensor(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags);
+    int weight_layer_slot(int bid) const;
 
     // convenience overload of create_tensor that doesn't require llama_model_loader
     ggml_tensor * create_tensor(const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags);

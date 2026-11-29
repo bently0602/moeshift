@@ -2271,6 +2271,110 @@ static json common_chat_extra_context() {
     return ctx;
 }
 
+static common_chat_params common_chat_params_init_inkling2(
+        const common_chat_template & tmpl, autoparser::generation_params inputs) {
+    const std::string header = "<|message_model|>";
+    const std::string think  = "<|content_thinking|>";
+    const std::string text   = "<|content_text|>";
+    const std::string invoke = "<|content_invoke_tool_json|>";
+    const std::string end    = "<|end_message|>";
+
+    // The template takes an effort level (none = 0.0 ... max = 0.99, default high = 0.9) rather than
+    // a thinking switch. A level set in chat_template_kwargs wins, then the effort that decided
+    // thinking; thinking turned off another way is the lowest level.
+    if (!inputs.extra_context.contains("reasoning_effort")) {
+        if (!inputs.reasoning_effort.empty()) {
+            inputs.extra_context["reasoning_effort"] = inputs.reasoning_effort;
+        } else if (!inputs.enable_thinking) {
+            inputs.extra_context["reasoning_effort"] = "none";
+        }
+    }
+
+    common_chat_params data;
+    data.prompt = common_chat_template_direct_apply_impl(tmpl, inputs);
+    data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs);
+    data.format = COMMON_CHAT_FORMAT_PEG_NATIVE;
+    data.supports_thinking = true;
+    data.thinking_start_tag = think;
+    data.thinking_end_tag = end;
+    data.preserved_tokens = { header, think, text, invoke, end };
+    data.message_spans = common_chat_split_by_role(data.prompt, {
+        {"assistant", header}, {"user", "<|message_user|>"},
+        {"system", "<|message_system|>"}, {"tool", "<|message_tool|>"},
+    });
+
+    if (inputs.has_continuation()) {
+        const auto & msg = inputs.continue_msg;
+        if (!msg.reasoning_content.empty()) {
+            data.generation_prompt = header + think + msg.reasoning_content;
+        }
+        if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
+            if (!data.generation_prompt.empty()) {
+                data.generation_prompt += end;
+            }
+            data.generation_prompt += header + text + msg.render_content();
+        }
+        data.prompt += data.generation_prompt;
+    }
+
+    const bool json_response = inputs.json_schema.is_object();
+    const bool use_tools = inputs.tools.is_array() && !inputs.tools.empty() && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
+    const bool require_tool = use_tools && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+    auto parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
+        auto reasoning = inputs.reasoning_format == COMMON_REASONING_FORMAT_NONE
+            ? p.content(p.literal(think) + p.until(end) + p.literal(end))
+            : p.literal(think) + p.reasoning(p.until(end)) + p.literal(end);
+        if (json_response) {
+            auto response = p.content(p.schema(p.json(), "response-format", inputs.json_schema));
+            return p.zero_or_more(p.literal(header) + reasoning) + p.literal(header + text) + response + end + p.end();
+        }
+        auto content = p.literal(text) + p.content(p.until(end)) + p.literal(end);
+        auto blocks = p.zero_or_more(p.literal(header) + (reasoning | content));
+        if (!use_tools) {
+            return blocks + p.end();
+        }
+
+        // A call is <|message_model|>NAME<|content_invoke_tool_json|>{"name": NAME, "args": {...}}<|end_message|>.
+        // The name before the marker is free text here: the JSON carries the tool that runs. With
+        // tool_choice auto, generation is constrained from the marker on (a lazy grammar, as the
+        // auto-parser formats have), so the JSON names an offered tool with arguments that fit its
+        // schema: without it, Inkling once called an unoffered tool with another tool's arguments.
+        auto calls = p.choice();
+        size_t index = 0;
+        foreach_function(inputs.tools, [&](const json & tool) {
+            const auto & fn = tool.at("function");
+            const std::string name = fn.at("name");
+            const std::string quoted = json(name).dump();
+            auto tool_name = p.literal("\"") + p.tool_name(p.literal(quoted.substr(1, quoted.size() - 2))) + "\"";
+            auto tool_args = p.tool_args(p.schema(p.json(), "inkling-args-" + std::to_string(index), fn.at("parameters")));
+            auto body = p.tool_open(p.literal("{")) << p.json_member("name", tool_name) << p.literal(",")
+                << p.json_member("args", tool_args) << p.tool_close(p.literal("}"));
+            calls |= p.rule("inkling-call-" + std::to_string(index), p.tool(body) + end);
+            ++index;
+        });
+        auto next_call = p.literal(header) + p.until(invoke) + p.literal(invoke) + calls;
+        auto tool_calls = p.trigger_rule("inkling-tool-calls", p.literal(invoke) + calls +
+                (inputs.parallel_tool_calls ? p.zero_or_more(next_call) : p.eps()));
+        auto tools = p.literal(header) + p.until(invoke) + tool_calls;
+        return blocks + (require_tool ? tools : p.optional(tools)) + p.end();
+    });
+    data.parser = parser.save();
+    if (json_response || use_tools) {
+        data.grammar_lazy = !json_response && !require_tool;
+        data.grammar = build_grammar([&](const common_grammar_builder & builder) {
+            foreach_function(inputs.tools, [&](const json & tool) {
+                auto schema = tool.at("function").at("parameters");
+                builder.resolve_refs(schema);
+            });
+            parser.build_grammar(builder, data.grammar_lazy);
+        });
+        if (data.grammar_lazy) {
+            data.grammar_triggers = { { COMMON_GRAMMAR_TRIGGER_TYPE_WORD, invoke } };
+        }
+    }
+    return data;
+}
+
 std::optional<common_chat_params> common_chat_try_specialized_template(
         const common_chat_template &          tmpl,
         const std::string &                   src,
@@ -2281,6 +2385,11 @@ std::optional<common_chat_params> common_chat_try_specialized_template(
         src.find("[ARGS]") != std::string::npos && src.find("[CALL_ID]") == std::string::npos) {
         LOG_DBG("Using specialized template: Ministral/Magistral Large 3\n");
         return common_chat_params_init_ministral_3(tmpl, params);
+    }
+
+    if (src.find("<|content_model_end_sampling|>") != std::string::npos &&
+        src.find("<|message_model|>") != std::string::npos) {
+        return common_chat_params_init_inkling2(tmpl, params);
     }
 
     // GPT-OSS - has unique channel-based structure that needs dedicated handler
@@ -2359,6 +2468,7 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
     params.tool_choice           = inputs.tool_choice;
     params.reasoning_format      = inputs.reasoning_format;
     params.enable_thinking       = inputs.enable_thinking;
+    params.reasoning_effort      = inputs.reasoning_effort;
     params.grammar               = inputs.grammar;
     params.now                   = inputs.now;
     params.add_generation_prompt = inputs.add_generation_prompt;
@@ -2606,8 +2716,31 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
             }
             return msg;
         }
-        throw std::runtime_error(std::string("Failed to parse input at pos ") + std::to_string(result.end) + ": " +
-                                 effective_input.substr(result.end));
+        // A final output the format cannot parse (for example a tool call of a tool that was not
+        // offered): keep what parsed and return the rest as text, rather than failing the request
+        common_chat_msg msg;
+        msg.role = "assistant";
+        std::unique_ptr<common_chat_peg_mapper> mapper;
+        if (params.format == COMMON_CHAT_FORMAT_PEG_GEMMA4) {
+            mapper = std::make_unique<common_chat_peg_gemma4_mapper>(msg);
+        } else {
+            mapper = std::make_unique<common_chat_peg_mapper>(msg);
+        }
+        // what parsed before the failure (reasoning, text), when it ends at a block boundary
+        size_t tail = 0;
+        if (result.end > 0 && result.end <= effective_input.size()) {
+            common_peg_parse_context head_ctx(effective_input.substr(0, result.end), flags);
+            const auto head = parser.parse(head_ctx);
+            if (!head.fail()) {
+                mapper->from_ast(head_ctx.ast, head);
+                tail = result.end;
+            }
+        }
+        LOG_WRN("%s: failed to parse the output at pos %zu, returning the rest as text: %s\n", __func__, tail,
+                effective_input.substr(tail, 200).c_str());
+        msg.tool_calls.clear();
+        msg.content += effective_input.substr(tail);
+        return msg;
     }
 
     common_chat_msg msg;

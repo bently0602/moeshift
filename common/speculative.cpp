@@ -835,11 +835,31 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     // draft-dspark: the draft carries a Markov head and uses an anchor-first block layout
     const bool is_dspark;
 
+    // Inkling2 DSpark (llama.cpp b12720, greedy drafting only):
+    //  - raw_features: the injection takes the raw target features (per-layer context mix, no encoder)
+    //  - sample_from_anchor = false: slot 0 of the block is a bonus anchor, drafts start at slot 1
+    //  - has_markov_context: the Markov head reads the context state of the last committed token, which
+    //    the injection returns as the pre-norm embedding; kept here for the last ctx_rows positions
+    bool raw_features       = false;
+    bool sample_from_anchor = true;
+    bool has_markov_context = false;
+    size_t ctx_rows = 0;
+    std::vector<float>     ctx_embd;
+    std::vector<llama_pos> ctx_pos;
+
     const int32_t * target_layer_ids   = nullptr; // model_dft's extract layer indices
     uint32_t        target_layer_ids_n = 0;
 
     // scratch buffer for concatenated target features [n_tokens, n_embd_enc]
     std::vector<float> features_buf;
+
+    // LLAMA_SPEC_PROF=1 (worker environment): per-step timings of the draft in us, printed every 256
+    // process() calls. Timing synchronizes the draft context after each step, so it slows drafting.
+    struct prof_t {
+        bool    on = false;
+        int64_t n_proc = 0, n_draft = 0;
+        int64_t t_gather = 0, t_enc = 0, t_inj = 0, t_dec = 0, t_smp = 0;
+    } prof;
 
     common_speculative_impl_draft_dflash(const common_params_speculative & params, uint32_t n_seq,
             common_speculative_type type = COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH)
@@ -872,13 +892,31 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         }
         mask_token_id = llama_vocab_mask(llama_model_get_vocab(model_dft));
 
+        raw_features = llama_model_dflash_raw_features(model_dft);
+        {
+            char buf[32] = {};
+            if (is_dspark && llama_model_meta_val_str(model_dft, "dflash.sample_from_anchor", buf, sizeof(buf)) >= 0) {
+                sample_from_anchor = std::strcmp(buf, "true") == 0;
+            }
+            if (llama_model_meta_val_str(model_dft, "dflash.has_markov_context", buf, sizeof(buf)) >= 0) {
+                has_markov_context = std::strcmp(buf, "true") == 0;
+            }
+        }
+        if (has_markov_context) {
+            ctx_rows = (size_t) block_size + 1;
+            ctx_embd.resize((size_t) n_seq * ctx_rows * (size_t) n_embd_dec);
+            ctx_pos.assign((size_t) n_seq * ctx_rows, -1);
+        }
+
         LOG_INF("%s: adding speculative implementation '%s'\n", __func__, common_speculative_type_to_str(type).c_str());
         LOG_INF("%s: - n_max=%d, n_min=%d, p_min=%.2f\n", __func__, this->params.n_max, this->params.n_min, this->params.p_min);
         LOG_INF("%s: - block_size=%d, mask_token_id=%d, n_extract=%u\n", __func__, block_size, mask_token_id, target_layer_ids_n);
+        LOG_INF("%s: - raw_features=%d, sample_from_anchor=%d, has_markov_context=%d\n", __func__,
+                raw_features, sample_from_anchor, has_markov_context);
 
         // DFlash input is [id_last, <mask> * (block_size-1)]: in-place denoising yields at most
-        // block_size-1 draft tokens, DSpark yield a full block_size draft tokens
-        const int32_t n_draft_max = is_dspark ? block_size : block_size - 1;
+        // block_size-1 draft tokens, anchor-first DSpark a full block_size draft tokens
+        const int32_t n_draft_max = is_dspark && sample_from_anchor ? block_size : block_size - 1;
         if (this->params.n_max > n_draft_max || this->params.n_min > n_draft_max) {
             LOG_WRN("%s: requested draft size (n_max=%d, n_min=%d) exceeds the trained block size %d -- clamping to %d\n",
                     __func__, this->params.n_max, this->params.n_min, block_size, n_draft_max);
@@ -886,8 +924,13 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             this->params.n_min = std::min(this->params.n_min, n_draft_max);
         }
 
-        batch        = llama_batch_init(llama_n_batch(ctx_dft), 0,          n_seq);
-        batch_inject = llama_batch_init(llama_n_batch(ctx_dft), n_embd_dec, n_seq);
+        // with a Markov context the block tokens carry their state embedding (f_rnn on the anchor row)
+        batch        = llama_batch_init(llama_n_batch(ctx_dft), has_markov_context ? n_embd_dec : 0, n_seq);
+        if (has_markov_context) {
+            // llama_batch_init allocates only one of token/embd (freed by llama_batch_free)
+            batch.token = (llama_token *) malloc(sizeof(llama_token) * llama_n_batch(ctx_dft));
+        }
+        batch_inject = llama_batch_init(llama_n_batch(ctx_dft), raw_features ? n_embd_enc : n_embd_dec, n_seq);
 
         // embd batches on an M-RoPE draft need 4 position rows per token
         is_mrope = llama_model_rope_type(model_dft) == LLAMA_ROPE_TYPE_MROPE;
@@ -910,8 +953,19 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             llama_set_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k], true);
         }
 
-        llama_set_embeddings_pre_norm(ctx_dft, true, /*masked*/ true);
+        // the context states come back for every injected row, not only output rows
+        llama_set_embeddings_pre_norm(ctx_dft, true, /*masked*/ !has_markov_context);
         llama_set_causal_attn(ctx_dft, false); // DFlash needs non-causal attention
+
+        const char * pe = std::getenv("LLAMA_SPEC_PROF");
+        prof.on = pe && *pe && *pe != '0';
+    }
+
+    void prof_report() {
+        const double np = std::max<int64_t>(1, prof.n_proc), nd = std::max<int64_t>(1, prof.n_draft);
+        LOG_INF("dflash prof: process %lld (gather %.0f, encode %.0f, inject %.0f us/call) | draft %lld (decode %.0f, sample %.0f us/call)\n",
+                (long long) prof.n_proc, prof.t_gather/np, prof.t_enc/np, prof.t_inj/np,
+                (long long) prof.n_draft, prof.t_dec/nd, prof.t_smp/nd);
     }
 
     ~common_speculative_impl_draft_dflash() override {
@@ -978,6 +1032,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 const int32_t n_chunk = std::min(n_ubatch, n_rows - offset);
 
                 // gather this chunk's target features, interleaved by extract layer
+                const int64_t t0 = prof.on ? ggml_time_us() : 0;
                 features_buf.resize((size_t) n_chunk * n_embd_enc);
                 for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
                     const float * layer = llama_get_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k]);
@@ -1015,19 +1070,29 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     /*.logits   =*/ nullptr,
                 };
 
-                int32_t rc = llama_encode(ctx_dft, enc_batch);
-                if (rc != 0) {
-                    LOG_ERR("%s: llama_encode(ctx_dft) failed rc=%d (n_tokens=%d, offset=%d)\n",
-                            __func__, rc, (int) n_chunk, (int) offset);
-                    return false;
+                const int64_t t1 = prof.on ? ggml_time_us() : 0;
+                int32_t rc = 0;
+                if (raw_features) {
+                    // the draft mixes the raw features itself while injecting
+                    batch_inject.n_tokens = n_chunk;
+                    std::memcpy(batch_inject.embd, features_buf.data(), (size_t) n_chunk * n_embd_enc * sizeof(float));
+                } else {
+                    rc = llama_encode(ctx_dft, enc_batch);
+                    if (rc != 0) {
+                        LOG_ERR("%s: llama_encode(ctx_dft) failed rc=%d (n_tokens=%d, offset=%d)\n",
+                                __func__, rc, (int) n_chunk, (int) offset);
+                        return false;
+                    }
+
+                    const float * inp_g = llama_get_embeddings_pre_norm(ctx_dft);
+                    GGML_ASSERT(inp_g && "DFlash encoder produced no output.");
+
+                    batch_inject.n_tokens = n_chunk;
+                    std::memcpy(batch_inject.embd, inp_g, (size_t) n_chunk * n_embd_dec * sizeof(float));
                 }
 
-                const float * inp_g = llama_get_embeddings_pre_norm(ctx_dft);
-                GGML_ASSERT(inp_g && "DFlash encoder produced no output.");
-
+                const int64_t t2 = prof.on ? ggml_time_us() : 0;
                 // inject the DFlash decoder K/V cache at the tokens' target positions
-                batch_inject.n_tokens = n_chunk;
-                std::memcpy(batch_inject.embd, inp_g, (size_t) n_chunk * n_embd_dec * sizeof(float));
 
                 for (int32_t i = 0; i < n_chunk; ++i) {
                     const llama_pos p = batch_in.pos[i_batch_beg[seq_id] + offset + i];
@@ -1047,10 +1112,64 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                             __func__, rc, (int) n_chunk, (int) offset);
                     return false;
                 }
+                if (has_markov_context) {
+                    store_context_states(seq_id, n_chunk);
+                }
+                if (prof.on && n_tokens <= 16) {
+                    llama_synchronize(ctx_dft);
+                    const int64_t t3 = ggml_time_us();
+                    prof.t_gather += t1 - t0; prof.t_enc += t2 - t1; prof.t_inj += t3 - t2;
+                    if (++prof.n_proc % 256 == 0) {
+                        prof_report();
+                    }
+                }
             }
         }
 
         return true;
+    }
+
+    // keep the context states of the injected rows near the end of the sequence (the anchor of the next
+    // block is the last committed token)
+    void store_context_states(llama_seq_id seq_id, int32_t n_chunk) {
+        const float * state = llama_get_embeddings_pre_norm(params.ctx_dft);
+        if (!state) {
+            return;
+        }
+        const llama_pos pos_min = std::max(0, batch_inject.pos[n_chunk - 1] - block_size);
+        for (int32_t i = 0; i < n_chunk; ++i) {
+            const llama_pos pos = batch_inject.pos[i];
+            if (pos < pos_min) {
+                continue;
+            }
+            const size_t slot = (size_t) seq_id * ctx_rows + (size_t) pos % ctx_rows;
+            std::memcpy(ctx_embd.data() + slot * n_embd_dec, state + (size_t) i * n_embd_dec, (size_t) n_embd_dec * sizeof(float));
+            ctx_pos[slot] = pos;
+        }
+    }
+
+    // context state of the token at pos, nullptr if it was not injected
+    const float * context_state(llama_seq_id seq_id, llama_pos pos) const {
+        if (pos < 0) {
+            return nullptr;
+        }
+        const size_t slot = (size_t) seq_id * ctx_rows + (size_t) pos % ctx_rows;
+        return ctx_pos[slot] == pos ? ctx_embd.data() + slot * n_embd_dec : nullptr;
+    }
+
+    // probability of the most likely token of output row idx (the draft's own confidence)
+    float top_prob(int32_t idx) const {
+        const float * logits = llama_get_logits_ith(params.ctx_dft, idx);
+        const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(params.ctx_dft)));
+        float mx = -INFINITY;
+        for (int32_t k = 0; k < n_vocab; ++k) {
+            mx = std::max(mx, logits[k]);
+        }
+        double sum = 0.0;
+        for (int32_t k = 0; k < n_vocab; ++k) {
+            sum += std::exp((double) (logits[k] - mx));
+        }
+        return (float) (1.0 / sum);
     }
 
     void draft(common_speculative_draft_params_vec & dparams) override {
@@ -1069,16 +1188,31 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 continue;
             }
 
-            common_sampler_reset(smpls[seq_id].get());
-
             const int32_t n = (int32_t) dp.n_past;
+
+            // the Markov head reads the context state of the token before the block: no draft without it
+            const float * state = has_markov_context ? context_state(seq_id, n - 1) : nullptr;
+            if (has_markov_context && !state) {
+                continue;
+            }
+
+            common_sampler_reset(smpls[seq_id].get());
 
             const int32_t n_draft = params.n_max;
 
-            const int32_t n_block_tokens = n_draft + (is_dspark ? 0 : 1);
+            const int32_t n_block_tokens = n_draft + (is_dspark && sample_from_anchor ? 0 : 1);
             i_block_beg[seq_id] = batch.n_tokens;
             n_block    [seq_id] = n_block_tokens;
             for (int32_t i = 0; i < n_block_tokens; ++i) {
+                if (state) {
+                    // anchor row: the context state; draft rows: zero (greedy drafting)
+                    float * row = batch.embd + (size_t) batch.n_tokens * n_embd_dec;
+                    if (i == 0) {
+                        std::memcpy(row, state, (size_t) n_embd_dec * sizeof(float));
+                    } else {
+                        std::fill(row, row + n_embd_dec, 0.0f);
+                    }
+                }
                 common_batch_add(batch, i == 0 ? dp.id_last : mask_token_id, n + i, { seq_id }, true);
             }
         }
@@ -1088,11 +1222,20 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         }
 
         // decode all sequence's noise block in a single batch
+        const int64_t td0 = prof.on ? ggml_time_us() : 0;
         int ret = llama_decode(ctx_dft, batch);
         if (ret != 0) {
             LOG_WRN("%s: llama_decode returned %d\n", __func__, ret);
             return;
         }
+        if (prof.on) {
+            llama_synchronize(ctx_dft);
+        }
+        const int64_t td1 = prof.on ? ggml_time_us() : 0;
+        struct prof_guard {
+            prof_t & p; int64_t td0, td1;
+            ~prof_guard() { if (p.on) { p.t_dec += td1 - td0; p.t_smp += ggml_time_us() - td1; p.n_draft++; } }
+        } guard{prof, td0, td1};
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             if (i_block_beg[seq_id] < 0) {
@@ -1107,7 +1250,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
             auto & result = *dp.result;
 
-            if (is_dspark) {
+            if (is_dspark && sample_from_anchor) {
                 // DSpark predicts the next token from position 0 and optionally truncates
                 // at the first position below the confidence threshold.
                 const float * conf = params.p_min > 0.0f ? llama_get_embeddings_pre_norm(ctx_dft) : nullptr;
@@ -1150,7 +1293,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
                     const llama_token id = cur_p->data[0].id;
 
-                    if (cur_p->data[0].p < params.p_min) {
+                    // the top-1 sampler leaves p at 1: take the draft's own probability of its token
+                    if (params.p_min > 0.0f && top_prob(beg + i) < params.p_min) {
                         break;
                     }
 

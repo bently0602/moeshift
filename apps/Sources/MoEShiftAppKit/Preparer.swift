@@ -109,7 +109,10 @@ final class Preparer: ObservableObject {
                               progress: nil)
         }
 
-        // 4. Only files this app downloaded are ever deleted.
+        // 4. The draft model, straight into the model folder.
+        let draft = try await downloadDraft(into: modelFolder)
+
+        // 5. Only files this app downloaded are ever deleted.
         if settings.deleteDownload {
             for url in downloaded {
                 try? FileManager.default.removeItem(at: url)
@@ -118,7 +121,21 @@ final class Preparer: ObservableObject {
         }
         step = "Done"
         detail = ""
-        return InstalledModel(gguf: stripped, experts: experts, stripped: true)
+        return InstalledModel(gguf: stripped, experts: experts, stripped: true, draft: draft)
+    }
+
+    private func downloadDraft(into modelFolder: URL) async throws -> URL? {
+        guard let draft = spec.draft else { return nil }
+        if let found = InstalledModel.draftURL(spec: spec, in: modelFolder) { return found }
+        step = "Downloading the draft model"
+        let destination = modelFolder.appendingPathComponent(draft.file.name)
+        log.note("— downloading \(draft.file.name) to \(modelFolder.path)")
+        let downloader = Downloader(url: draft.url, destination: destination, size: draft.file.size,
+                                    sha256: draft.file.sha256) { progress in
+            Task { @MainActor in self.show(progress) }
+        }
+        try await downloader.run()
+        return destination
     }
 
     private func show(_ progress: Downloader.Progress) {

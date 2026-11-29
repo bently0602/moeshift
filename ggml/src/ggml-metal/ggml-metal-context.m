@@ -59,6 +59,7 @@ struct ggml_metal {
     int n_nodes_0;      // number of nodes submitted by the main thread
     int n_nodes_1;      // remaining number of nodes submitted by the n_cb threads
     int n_nodes_per_cb;
+    int cb_bounds[GGML_METAL_MAX_COMMAND_BUFFERS + 1]; // node range of each of the n_cb command buffers
 
     struct ggml_cgraph * gf;
 
@@ -477,6 +478,19 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
 
         ctx->n_nodes_per_cb = (ctx->n_nodes_1 + ctx->n_cb - 1) / ctx->n_cb;
 
+        // The ops of one command buffer are not fused with the next one's, so a boundary inside a
+        // fusable sequence would change the result. No fusion includes a matrix multiplication after
+        // its first op, so each boundary moves forward to one: n_cb > 1 gives the same output as 1.
+        ctx->cb_bounds[0] = ctx->n_nodes_0;
+        for (int i = 1; i <= ctx->n_cb; ++i) {
+            int b = i == ctx->n_cb ? gf->n_nodes : MIN(gf->n_nodes, ctx->n_nodes_0 + i*ctx->n_nodes_per_cb);
+            while (i < ctx->n_cb && b < gf->n_nodes &&
+                   gf->nodes[b]->op != GGML_OP_MUL_MAT && gf->nodes[b]->op != GGML_OP_MUL_MAT_ID) {
+                ++b;
+            }
+            ctx->cb_bounds[i] = MAX(b, ctx->cb_bounds[i - 1]);
+        }
+
         if (ctx->capture_compute >= 0) {
             ctx->capture_compute--;
         }
@@ -707,16 +721,13 @@ void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
         const int n_cb_l = ctx->n_cb;
 
         const int n_nodes_0 = ctx->n_nodes_0;
-        const int n_nodes_1 = ctx->n_nodes_1;
-
-        const int n_nodes_per_cb = ctx->n_nodes_per_cb;
 
         int idx_start = 0;
         int idx_end   = n_nodes_0;
 
         if (cb_idx < n_cb_l) {
-            idx_start = n_nodes_0 + (                                         (cb_idx + 0) * n_nodes_per_cb);
-            idx_end   = n_nodes_0 + (MIN((cb_idx == n_cb_l - 1) ? n_nodes_1 : (cb_idx + 1) * n_nodes_per_cb, n_nodes_1));
+            idx_start = ctx->cb_bounds[cb_idx];
+            idx_end   = ctx->cb_bounds[cb_idx + 1];
         }
 
         id<MTLCommandBuffer> cmd_buf = ctx->cmd_bufs[cb_idx].obj;

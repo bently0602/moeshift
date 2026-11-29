@@ -70,8 +70,9 @@ llama_context::llama_context(
     cparams.warmup           = false;
     cparams.n_expert_used    = 0;
 
-    cparams.embeddings_layer_inp.resize(hparams.n_layer, false);
-    embd_layer_inp.resize(hparams.n_layer);
+    // one more than the layers: some targets also expose their final hidden state (Inkling2 for DSpark)
+    cparams.embeddings_layer_inp.resize(hparams.n_layer + 1, false);
+    embd_layer_inp.resize(hparams.n_layer + 1);
 
     cparams.n_ctx            = params.n_ctx           == 0    ? hparams.n_ctx_train           : params.n_ctx;
     cparams.rope_freq_base   = params.rope_freq_base  == 0.0f ? hparams.rope_freq_base_train  : params.rope_freq_base;
@@ -1162,7 +1163,7 @@ void llama_context::set_embeddings_pre_norm(bool value, bool masked) {
 void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
     LLAMA_LOG_DEBUG("%s: lid = %d, enable = %d\n", __func__, lid, enable);
 
-    GGML_ASSERT(lid < model.hparams.n_layer);
+    GGML_ASSERT(lid < cparams.embeddings_layer_inp.size());
 
     cparams.embeddings_layer_inp[lid] = enable;
 
@@ -1885,8 +1886,10 @@ int llama_context::decode(const llama_batch & batch_inp) {
     const auto & hparams = model.hparams;
 
     const int64_t n_vocab = vocab.n_tokens();
+    // a DFlash draft with per-layer context mixes (Inkling2) injects the raw target features
+    const bool raw_features = batch_inp.embd && !batch_inp.token && llama_model_dflash_raw_features(&model);
     const int64_t n_embd  = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP
-            ? hparams.n_embd_pre_norm() : hparams.n_embd_inp();
+            ? hparams.n_embd_pre_norm() : raw_features ? hparams.n_embd_inp_enc() : hparams.n_embd_inp();
 
     // when computing embeddings, all tokens are output
     const bool output_all   = cparams.embeddings;
@@ -2521,6 +2524,9 @@ void llama_context::output_reorder() {
 //
 
 uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
+    if (model.arch == LLM_ARCH_INKLING2_LOOP) {
+        return std::max<uint32_t>(1024u, 32u * model.n_tensors());
+    }
     if (model.arch == LLM_ARCH_QWEN3NEXT || model.arch == LLM_ARCH_KIMI_LINEAR || model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN4EXP) {
         return std::max<uint32_t>(n_tokens * 40, 32u * model.n_tensors());
     }

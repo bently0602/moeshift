@@ -1,14 +1,15 @@
 # MoEShift apps
 
-Three small Mac apps, one per model. Each downloads and prepares its model, then starts and stops
+Four small Mac apps, one per model. Each downloads and prepares its model, then starts and stops
 the engine with the settings measured on a Mac Studio with M5 Max and 36 GB
 ([measurements](../MACM5MAX36GB.md)):
 
 | App | Model | Download | Kept on disk | Default port |
 |---|---|---:|---:|---:|
 | MoEShift Flash Next | Qwen 3.8 Flash Next, ISTA-DASLab GSQ-RCO IQ3_XXS | 75.8 GB | 75.8 GB | 8080 |
-| MoEShift A3B | Qwen3.6 35B A3B, unsloth UD-Q6_K_XL | 31.8 GB | 31.8 GB | 8081 |
+| MoEShift A3B | Qwen3.6 35B A3B, unsloth UD-Q6_K_XL, with a DSpark draft model | 32.4 GB | 32.4 GB | 8081 |
 | MoEShift Flash Next Coder | Qwen 3.8 Flash Next Coder, ISTA-DASLab GSQ-RCO, 256 of 512 experts | 58.4 GB | 58.4 GB | 8082 |
+| MoEShift Inkling | Inkling 2 Mini, ISTA-DASLab GSQ-RCO IQ3_S, with a DSpark draft model | 11.8 GB | 11.8 GB | 8083 |
 
 Flash Next Coder is Flash Next with half of its routed experts removed, chosen by ISTA-DASLab for
 code, agentic tool use and vision; other tasks are weaker by design, so for general use pick Flash
@@ -18,6 +19,22 @@ the per-layer n-gram table) is the same file as Flash Next's second shard: to sk
 again, copy `Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf` into the download folder as
 `Qwen3.8-Flash-Next-GSQ-RCO-IQ1_M-00002-of-00002.gguf` before setup (setup accepts it by size and
 `moeshift experts verify` checks it). See [measurements](../MACM5MAX36GB.md#flash-next-coder-c1).
+
+Inkling 2 Mini is the smallest: a 26B looped MoE whose middle 12 of 24 layers run three times. It
+downloads from a pinned Hugging Face revision, the one measured. It has no switch to turn thinking
+off, only an effort level, which the Thinking setting sets: **Off** is the lowest level and still
+thinks briefly, as the model's card says; Low and Medium also lower the level, so the model thinks
+less on its own, and keep their caps as for the other models. See
+[measurements](../MACM5MAX36GB.md#inkling-2-mini-backport-uncommitted).
+
+MoEShift A3B and MoEShift Inkling also download a small draft model into the model folder (pinned
+revision): Red Hat's DSpark draft for Qwen3.6 as converted by Anbeeld (0.57 GB), and ISTA-DASLab's
+DSpark draft for Inkling (0.40 GB). Where the text does not repeat, it guesses the next tokens and
+the model checks them in one step: faster replies for about 0.8–2 GB more memory. An install
+prepared before gets the draft in the background on the next start and uses it from the start after;
+until then the engine drafts from repeated text alone. See measurements for
+[Qwen3.6](../MACM5MAX36GB.md#dspark-drafting-for-qwen36-uncommitted) and
+[Inkling](../MACM5MAX36GB.md#dspark-drafting-for-inkling-uncommitted).
 
 ## Build
 
@@ -29,7 +46,7 @@ needed. From the repository root:
 apps/build.sh
 ```
 
-This builds the engine (`scripts/build-moeshift.sh`), then the three apps into `build/apps/`. Each app
+This builds the engine (`scripts/build-moeshift.sh`), then the four apps into `build/apps/`. Each app
 bundle contains the `moeshift` binary and a copy of [configs/moeshift.json](../configs/moeshift.json),
 the tuned profiles. The engine is built for the Mac that builds it (`GGML_NATIVE`), and the apps
 are signed ad hoc, for that Mac only. Open them from `build/apps/` or copy them to `/Applications`.
@@ -116,8 +133,8 @@ GGUF, run setup from it and delete the original shards once the stripped GGUF is
   [measurements](../MACM5MAX36GB.md#a-128k-context-limit-l4)). Requests that fit get the same
   output: Flash Next's `short.json` and `long.json` gave byte-identical replies at 16k and 128k, at
   the same speed. Change it while the engine is stopped.
-- Everything else is fixed: n-gram drafting on repeated text and the cache settings of each
-  profile.
+- Everything else is fixed: n-gram drafting on repeated text (and the A3B and Inkling draft models)
+  and the cache settings of each profile.
 
 Settings and the generated engine configuration are in
 `~/Library/Application Support/MoEShift/<model>/` (mode 0600, since they hold the API key). The

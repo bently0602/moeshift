@@ -128,23 +128,78 @@ class OnboardingTest(unittest.TestCase):
             setup.prepare(preset, first, self.home)
 
     def test_complete_managed_qwen_skips_source_and_download(self):
-        preset = self.fixture(1)
+        preset = self.fixture(-1)
         managed = self.home / ".moeshift/models" / preset.alias
         managed.mkdir(parents=True)
         name = preset.files[0][0]
         shutil.copyfile(self.source / name, managed / name)
         self.mock("onboarding.can_resolve", return_value=True)
         self.mock("onboarding.download", side_effect=AssertionError("unnecessary download"))
-        with patch("onboarding.choose", return_value=1):
+        # The draft model cannot be fetched: the profile falls back to n-gram drafting alone.
+        self.mock("onboarding.direct_download", side_effect=ValueError("no network in tests"))
+        with patch("onboarding.choose", return_value=len(setup.PRESETS) - 1):
             self.assertTrue(setup.wizard(self.config, False))
         config = json.loads(self.config.read_text())
         self.assertEqual(list(config["models"]), [preset.alias])
-        args = config["models"][preset.alias]["args"]
+        profile = config["models"][preset.alias]
+        args = profile["args"]
         self.assertEqual(args["model"], str(managed / name))
         self.assertEqual(args["moe-experts"], str(managed / "experts"))
+        self.assertEqual((args["spec-type"], args["spec-draft-n-max"]), ("ngram-simple", 1))
+        self.assertNotIn("spec-draft-model", args)
+        self.assertNotIn("spec-draft-p-min", args)
+        self.assertEqual((profile["env"]["LLAMA_MOE_DECODE_ROWS"], profile["env"]["LLAMA_MOE_DECODE_WINDOW"]), (2, 12))
+        self.assertNotIn("LLAMA_DFLASH_SHARE_EMBD", profile["env"])
+        self.assertIn("drafting from repeated text only", self.log.getvalue())
+
+    def test_qwen_draft_download_checked_and_reused(self):
+        preset = self.fixture(-1)
+        blob = b"draft model bytes"
+        draft = replace(preset.draft, size=len(blob), sha256=__import__("hashlib").sha256(blob).hexdigest())
+        preset = replace(preset, draft=draft)
+        folder = self.home / "models"
+        folder.mkdir()
+
+        def fake(url, target, size, check):
+            self.assertIn(f"{draft.repo}/resolve/{draft.revision}/{draft.file}", url)
+            part = target.with_suffix(".gguf.part")
+            part.write_bytes(blob)
+            check(part)
+            part.rename(target)
+
+        with patch("onboarding.direct_download", side_effect=fake) as download:
+            path = setup.fetch_draft(preset, folder, True)
+            self.assertEqual(path, folder / draft.file)
+            self.assertEqual(setup.fetch_draft(preset, folder, True), path)  # checked, not downloaded again
+            self.assertEqual(download.call_count, 1)
+        profile = json.loads((ROOT / "configs/moeshift.json").read_text())["models"][preset.alias]
+        setup.apply_draft(profile, path)
+        self.assertEqual(profile["args"]["spec-draft-model"], str(path))
+        self.assertEqual(profile["args"]["spec-type"], "ngram-simple,draft-dspark")
+        (folder / draft.file).write_bytes(b"x" * len(blob))  # same size, wrong content
+        self.assertIsNone(setup.fetch_draft(preset, folder, False))
+
+    def test_inkling_menu_order_and_default_config(self):
+        self.assertEqual([p.arch for p in setup.PRESETS], ["qwen4exp", "inkling2_loop", "qwen35moe"])
+        preset = self.fixture(1)
+        model = self.source / preset.files[0][0]
+        self.mock("onboarding.can_resolve", return_value=False)
+        self.mock("onboarding.download", side_effect=AssertionError("offline"))
+        with patch("onboarding.choose", return_value=1) as menu, patch("builtins.input", return_value=str(model)):
+            self.assertTrue(setup.wizard(self.config, False))
+        self.assertIn("Inkling-2-Mini", menu.call_args.args[1][1])
+        expected = json.loads((ROOT / "configs/moeshift.json").read_text())
+        expected["models"] = {preset.alias: expected["models"][preset.alias]}
+        folder = self.home / ".moeshift/models" / preset.alias / "experts"
+        expected["models"][preset.alias]["args"].update({"model": str(model), "moe-experts": str(folder)})
+        # offline: no draft model, so the profile drafts from repeated text alone
+        setup.apply_draft(expected["models"][preset.alias], None)
+        self.assertEqual(json.loads(self.config.read_text()), expected)
+        self.assertNotIn("spec-draft-model", expected["models"][preset.alias]["args"])
+        self.assertTrue((folder / "manifest.json").is_file())
 
     def test_wrong_preset_and_space(self):
-        preset = self.fixture(1)
+        preset = self.fixture(-1)
         path = self.source / preset.files[0][0]
         with self.assertRaisesRegex(ValueError, "architecture"):
             setup.validate_shard(path, replace(preset, arch="wrong"), 0)
@@ -159,7 +214,8 @@ class OnboardingTest(unittest.TestCase):
         with patch("onboarding.choose", return_value=0), self.assertRaises(SystemExit):
             setup.wizard(self.config, True)
         self.assertEqual(self.config.read_bytes(), b"broken")
-        with patch("onboarding.choose", side_effect=[1, 2]):
+        with patch("onboarding.choose", side_effect=[1, 1, len(setup.PRESETS)]), \
+             patch("builtins.input", return_value=""):
             self.assertFalse(setup.wizard(self.config, True))
         self.assertEqual(json.loads(self.config.read_text()), json.loads(setup.TEMPLATE.read_text()))
         self.assertEqual(next(self.home.glob("config.json.backup-*")).read_bytes(), b"broken")
@@ -181,7 +237,7 @@ class OnboardingTest(unittest.TestCase):
             self.assertIn("ETA", self.log.getvalue())
 
     def test_hf_download_and_direct_fallback(self):
-        preset = self.fixture(0)
+        preset = replace(self.fixture(0), revision="pinned-revision")
         managed = self.home / "library"
         managed.mkdir()
         fake = self.home / "hf"
@@ -189,6 +245,7 @@ class OnboardingTest(unittest.TestCase):
 import shutil, sys
 from pathlib import Path
 remote = Path(sys.argv[3])
+assert sys.argv[4:6] == ["--revision", "pinned-revision"]
 if remote.name.endswith("00002-of-00002.gguf"):
     sys.exit(1)
 out = Path(sys.argv[-1]) / remote
@@ -201,16 +258,17 @@ print("reconstructing file: 50%|###| 4.10kB / 8.20kB", flush=True)
         response = BytesIO(body)
         response.status = 200
         with patch("shutil.which", return_value=str(fake)), \
-             patch("onboarding.urlopen", return_value=response), patch("onboarding.choose", return_value=0), \
+             patch("onboarding.urlopen", return_value=response) as request, patch("onboarding.choose", return_value=0), \
              patch("onboarding.transfer_status", wraps=setup.transfer_status) as progress:
             setup.download(preset, managed)
         self.assertTrue(any(call.args[0] == 4100 for call in progress.call_args_list))
+        self.assertIn(f"/resolve/{preset.revision}/", request.call_args.args[0].full_url)
         self.assertIn("ETA", self.log.getvalue())
         for remote, _ in preset.files:
             self.assertEqual((managed / Path(remote).name).read_bytes(), (self.source / Path(remote).name).read_bytes())
 
     def test_temporary_hf_install_failure_cleanup(self):
-        preset = self.fixture(1)
+        preset = self.fixture(-1)
         dest = self.home / "library"
         dest.mkdir()
         payload = next(self.source.glob("*.gguf")).read_bytes()

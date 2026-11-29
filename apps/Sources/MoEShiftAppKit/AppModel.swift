@@ -65,6 +65,7 @@ final class AppModel: ObservableObject {
             showingSetup = true
             return
         }
+        fetchDraftIfMissing(installed)
         do {
             try ConfigWriter.write(spec: spec, model: installed, settings: settings, store: store)
         } catch {
@@ -73,6 +74,29 @@ final class AppModel: ObservableObject {
         }
         engine.start(config: store.configURL, port: settings.port, alias: spec.alias,
                      apiKey: settings.engineAPIKey)
+    }
+
+    private var draftTask: Task<Void, Never>?
+
+    /// A model prepared before its profile had a draft model gets the draft in the background; the
+    /// engine uses it from its next start and drafts from repeated text alone until then.
+    private func fetchDraftIfMissing(_ installed: InstalledModel) {
+        guard let draft = spec.draft, installed.draft == nil, draftTask == nil else { return }
+        let folder = URL(fileURLWithPath: settings.modelFolder)
+        let destination = folder.appendingPathComponent(draft.file.name)
+        engine.log.note("— downloading the draft model \(draft.file.name) (\(formatBytes(draft.file.size))) for faster replies; it is used from the next start")
+        let log = engine.log
+        draftTask = Task {
+            do {
+                try await Downloader(url: draft.url, destination: destination, size: draft.file.size,
+                                     sha256: draft.file.sha256) { _ in }.run()
+                log.note("— draft model ready; restart the engine to use it")
+                refreshInstalled()
+            } catch {
+                log.note("— draft model download failed: \(error.localizedDescription)")
+                draftTask = nil
+            }
+        }
     }
 
     func prepare(source: URL?) {

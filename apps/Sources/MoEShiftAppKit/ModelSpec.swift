@@ -9,6 +9,18 @@ public struct ModelFile: Sendable {
     public var name: String { (remotePath as NSString).lastPathComponent }
 }
 
+/// A speculative draft model that the profile loads (`spec-draft-model`), pinned to the tested file.
+/// It lives in the model folder next to the prepared files.
+public struct DraftModel: Sendable {
+    public let repo: String
+    public let revision: String
+    public let file: ModelFile
+
+    public var url: URL {
+        URL(string: "https://huggingface.co/\(repo)/resolve/\(revision)/\(file.remotePath)?download=true")!
+    }
+}
+
 /// Everything an app needs to know about its model. The tuned settings are not here: they come from
 /// the bundled copy of configs/moeshift.json, the profile named `alias`.
 public struct ModelSpec: Sendable {
@@ -24,6 +36,10 @@ public struct ModelSpec: Sendable {
     public let tagline: String
     /// Thinking for requests that set no reasoning effort, until the user picks one.
     public let defaultReasoningEffort: String
+    /// The Hugging Face revision downloaded: a commit for files pinned to the tested version.
+    public var revision = "main"
+    /// The draft model of a profile with draft-model speculative decoding, or nil.
+    public var draft: DraftModel? = nil
 
     public var downloadBytes: Int64 { files.reduce(0) { $0 + $1.size } }
     /// Approximate size of the stripped GGUF: everything but the experts.
@@ -32,7 +48,7 @@ public struct ModelSpec: Sendable {
     public var keptBytes: Int64 { expertBytes + strippedBytes }
 
     public func url(for file: ModelFile) -> URL {
-        URL(string: "https://huggingface.co/\(repo)/resolve/main/\(file.remotePath)?download=true")!
+        URL(string: "https://huggingface.co/\(repo)/resolve/\(revision)/\(file.remotePath)?download=true")!
     }
 
     public static let flashNext = ModelSpec(
@@ -88,5 +104,40 @@ public struct ModelSpec: Sendable {
         strippedName: "Qwen3.6-35B-A3B-UD-Q6_K_XL-les.gguf",
         defaultPort: 8081,
         tagline: "unsloth UD-Q6_K_XL",
-        defaultReasoningEffort: "high")
+        defaultReasoningEffort: "high",
+        // Red Hat's DSpark draft (Apache 2.0) as a GGUF: guesses one or two tokens where the text does
+        // not repeat; 0.57 GB.
+        draft: DraftModel(
+            repo: "Anbeeld/Qwen3.6-35B-A3B-DSpark-GGUF",
+            revision: "c906bddc2f2177c7881fe1bdd0d8db77cb5cd1a7",
+            file: ModelFile(remotePath: "Qwen3.6-35B-A3B-DSpark-Q4_K_M.gguf",
+                            size: 569_584_128,
+                            sha256: "16b60f4f9070f6bcee55c1f74db8abfd622374298fa8f01d4f5469559bcf3fa8")))
+
+    /// Inkling 2 Mini, a looped MoE: the middle 12 of its 24 layers run three times, 128 experts per
+    /// layer. Its template has no thinking switch, only an effort level (0.0 for none), so thinking
+    /// is capped by budget like the other models'.
+    public static let inkling = ModelSpec(
+        alias: "inkling-2-mini-rco-gsq-iq3-s",
+        displayName: "Inkling 2 Mini",
+        repo: "ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF",
+        files: [
+            ModelFile(remotePath: "Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf",
+                      size: 11_425_259_648,
+                      sha256: "8a3515374c3cd9b65a1677b17e805bb1e32df8e98756e5f0d2fe1837d62aa4cb"),
+        ],
+        expertBytes: 9_523_298_304,
+        strippedName: "Inkling-2-Mini-GSQ-RCO-IQ3_S-les.gguf",
+        defaultPort: 8083,
+        tagline: "GSQ-RCO IQ3_S",
+        defaultReasoningEffort: "medium",
+        revision: "f0da1097633dd7c2f5733e4077cff861be122245",
+        // ISTA-DASLab's DSpark draft from the same repository (0.40 GB): guesses the next token where
+        // the text does not repeat.
+        draft: DraftModel(
+            repo: "ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF",
+            revision: "f0da1097633dd7c2f5733e4077cff861be122245",
+            file: ModelFile(remotePath: "dspark-Inkling-2-Mini-Q8_0.gguf",
+                            size: 404_128_576,
+                            sha256: "7cca0010feae71c25c8530b202e05fd9d1eae09f635ae4f5f31b9f20470e8c48")))
 }

@@ -55,4 +55,27 @@ step, so each row waits only for its own missing experts.
 On this machine, n-gram drafting pays off only on text that repeats its context. A separate draft
 model was slower: each drafted row reads its own experts, and rejected rows waste those reads.
 
-Measurements are in [MACM5MAX36GB.md](../../MACM5MAX36GB.md#speculative-decoding-phases-a-and-b).
+## Block draft models (DFlash, DSpark)
+
+A DFlash or DSpark draft reads the target's hidden states at a few layers (`dflash.target_layers`)
+and drafts a block in one pass; see [draft models](../draft-models.md). After every target batch the
+drafter copies those layers' inputs, encodes them and writes them into its own K/V cache
+(`common_speculative_impl_draft_dflash::process`).
+
+- Listed after `ngram-simple` in `spec-type`, the draft model guesses only when the n-gram drafter
+  has nothing (drafters are tried in their listed order).
+- Keep drafts short and confident: a check of n rows reads up to n times a token's experts. On
+  Qwen3.6 a 2-row check cost about 1.8 times a 1-row step; 2 drafted tokens with
+  `spec-draft-p-min: 0.5` (3-row checks) paid, 4 and 8 did not.
+- Keep the draft small: what it holds comes out of the file cache, so the target reads more experts
+  from the SSD. DFlash/DSpark draft contexts take 64-token microbatches (their full-vocabulary
+  logits made 512-token buffers cost about 0.5 GB), and `LLAMA_DFLASH_SHARE_EMBD=1` reads the
+  target's token embedding instead of the draft's copy.
+- Drafts with a reduced vocabulary (`d2t`) are scattered into the target vocabulary in the graph.
+- Inkling 2's draft (ported from llama.cpp b12720) takes the raw target features (visits 5, 23 and
+  41 and the final hidden state) and mixes them per layer into its K/V cache; its recurrent Markov
+  head reads the context state of the last committed token, which the injection returns. It has no
+  confidence head: `spec-draft-p-min` then gates on the draft's own probability of its token.
+
+Measurements are in [MACM5MAX36GB.md](../../MACM5MAX36GB.md#speculative-decoding-phases-a-and-b)
+and, for DSpark, [DSpark drafting for Qwen3.6](../../MACM5MAX36GB.md#dspark-drafting-for-qwen36-uncommitted).

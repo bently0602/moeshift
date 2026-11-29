@@ -12,6 +12,51 @@ enum {
     GGML_MOE_SLOT_MARKER_PARAM = 15,
     GGML_MOE_SLOT_MARKER = 0x4c4553,
 };
+enum {
+    GGML_INKLING_FUSION_PARAM = 15,
+    GGML_INKLING_CLIP        = 0x49434c,
+    GGML_INKLING_SITU        = 0x495354,
+};
+
+struct ggml_metal_kargs_inkling_clip {
+    int width;
+    int scaled;
+    float threshold;
+    float eps;
+    int scale_rows; // the scale repeats every scale_rows rows (one token's rows when broadcast over tokens)
+};
+
+// one-token Inkling short convolution (ggml_metal_op_inkling_conv): byte strides of the past inputs
+// (n_conv - 1 = 3 per channel), the new input, the weights and the residual; outputs contiguous
+struct ggml_metal_kargs_inkling_conv {
+    int32_t  n_channels;
+    uint64_t past_nb0;
+    uint64_t past_nb1;
+    uint64_t cur_nb1;
+    uint64_t w_nb1;
+    uint64_t res_nb0;
+    float    scale;
+    float    bias;
+};
+
+struct ggml_metal_kargs_inkling_ctrl {
+    int32_t count;
+};
+
+struct ggml_metal_kargs_inkling_situ {
+    int count;
+    float inv_beta;
+    float beta;
+    float inv_linear_beta;
+    float linear_beta;
+    // the gate and up inputs: rows of ne0 contiguous values, with byte strides of rows and of planes
+    int ne0;
+    int ne1;
+    uint64_t x_nb1;
+    uint64_t x_nb2;
+    uint64_t y_nb1;
+    uint64_t y_nb2;
+};
 
 // kernel parameters for mat-mat threadgroups
 //
@@ -56,6 +101,9 @@ enum {
 
 #define N_R0_MXFP4 2
 #define N_SG_MXFP4 2
+
+#define N_R0_NVFP4 4
+#define N_SG_NVFP4 8
 
 #define N_R0_Q2_K 4
 #define N_SG_Q2_K 2
@@ -118,8 +166,13 @@ enum {
 #define FC_GATED_DELTA_NET             1600
 
 // op-specific constants
+#define OP_FLASH_ATTN_EXT_MIN_TILED_Q 20
 #define OP_FLASH_ATTN_EXT_NQPSG 8
 #define OP_FLASH_ATTN_EXT_NCPSG 64
+
+// Optional sources of the tiled Metal Flash Attention kernel.
+#define GGML_METAL_FA_REL_TABLE 5
+#define GGML_METAL_FA_REL_POS   6
 
 #define OP_FLASH_ATTN_EXT_VEC_NQPSG 1
 #define OP_FLASH_ATTN_EXT_VEC_NCPSG 32
@@ -415,6 +468,7 @@ typedef struct {
     float    m1;
     int32_t  n_head_log2;
     float    logit_softcap;
+    int32_t  n_relative;
 } ggml_metal_kargs_flash_attn_ext;
 
 typedef struct {
@@ -450,6 +504,7 @@ typedef struct {
     float    m1;
     int32_t  n_head_log2;
     float    logit_softcap;
+    int32_t  n_relative; // compact relative bias: entries per (token, head) row of the table
 } ggml_metal_kargs_flash_attn_ext_vec;
 
 typedef struct {

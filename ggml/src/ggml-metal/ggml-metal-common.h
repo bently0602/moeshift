@@ -44,6 +44,7 @@ bool ggml_mem_ranges_check(ggml_mem_ranges_t mrs, const struct ggml_tensor * ten
 // the same for one tensor that an op only reads
 bool ggml_mem_ranges_add_src  (ggml_mem_ranges_t mrs, const struct ggml_tensor * tensor);
 bool ggml_mem_ranges_check_src(ggml_mem_ranges_t mrs, const struct ggml_tensor * tensor);
+int ggml_metal_inkling_fusion_span(const struct ggml_cgraph * gf, int first, int end);
 
 // reorder the nodes in the graph to improve concurrency, while respecting fusion
 //

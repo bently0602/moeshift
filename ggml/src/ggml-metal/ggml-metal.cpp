@@ -7,6 +7,7 @@
 #include "ggml-metal-context.h"
 #include "ggml-metal-ops.h"
 
+#include <cstdlib>
 #include <mutex>
 #include <string>
 
@@ -594,6 +595,19 @@ static void ggml_backend_metal_graph_optimize(ggml_backend_t backend, ggml_cgrap
     ggml_metal_graph_optimize(ctx, cgraph);
 }
 
+// GGML_METAL_N_CB=N (set by a model profile): the nodes after the main thread's first part are
+// encoded by N threads into N command buffers instead of one. Inkling's decode graphs encode about
+// 250 nodes per layer visit while the GPU waits, so 2 hides much of that; same output. Default 1.
+static int ggml_backend_metal_env_n_cb() {
+    const char * env = getenv("GGML_METAL_N_CB");
+    const int n = env && *env ? atoi(env) : 1;
+    if (n < 1 || n > 8) {
+        GGML_LOG_WARN("%s: GGML_METAL_N_CB must be 1-8, using 1\n", __func__);
+        return 1;
+    }
+    return n;
+}
+
 static void ggml_backend_metal_set_n_cb(ggml_backend_t backend, int n_cb) {
     GGML_ASSERT(ggml_backend_is_metal(backend));
 
@@ -645,7 +659,7 @@ ggml_backend_t ggml_backend_metal_init(void) {
         /* .context   = */ ctx,
     };
 
-    ggml_backend_metal_set_n_cb(backend, 1);
+    ggml_backend_metal_set_n_cb(backend, ggml_backend_metal_env_n_cb());
 
     return backend;
 }
@@ -739,7 +753,7 @@ static ggml_backend_t ggml_backend_metal_device_init_backend(ggml_backend_dev_t 
         /* .context   = */ ctx,
     };
 
-    ggml_backend_metal_set_n_cb(backend, 1);
+    ggml_backend_metal_set_n_cb(backend, ggml_backend_metal_env_n_cb());
 
     return backend;
 

@@ -2,7 +2,11 @@
 
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
+#include "ggml-metal-impl.h"
 
+#include <algorithm>
+#include <unordered_map>
+#include <array>
 #include <vector>
 
 // represents a memory range (i.e. an interval from a starting address p0 to an ending address p1 in a given buffer pb)
@@ -189,6 +193,9 @@ struct node_info {
 
     std::vector<ggml_tensor *> fused;
 
+    // fused nodes before the last one whose writes others may depend on (the last one's is dst())
+    std::vector<ggml_tensor *> extra_dst;
+
     ggml_op op() const {
         return node->op;
     }
@@ -228,6 +235,12 @@ static std::vector<int> ggml_metal_graph_optimize_reorder(const std::vector<node
             }
         }
 
+        for (const auto * extra : node.extra_dst) {
+            if (!ggml_mem_ranges_add_dst(mrs, extra)) {
+                return false;
+            }
+        }
+
         return ggml_mem_ranges_add_dst(mrs, node.dst());
     };
 
@@ -248,6 +261,12 @@ static std::vector<int> ggml_metal_graph_optimize_reorder(const std::vector<node
                         return false;
                     }
                 }
+            }
+        }
+
+        for (const auto * extra : node.extra_dst) {
+            if (!ggml_mem_ranges_check_dst(mrs, extra)) {
+                return false;
             }
         }
 
@@ -372,6 +391,42 @@ static std::vector<int> ggml_metal_graph_optimize_reorder(const std::vector<node
     return res;
 }
 
+int ggml_metal_inkling_fusion_span(const ggml_cgraph * gf, int first, int end) {
+    static constexpr ggml_op clip[] = {
+        GGML_OP_MUL, GGML_OP_SQR, GGML_OP_SUM_ROWS, GGML_OP_SQRT, GGML_OP_SCALE,
+        GGML_OP_FILL, GGML_OP_DIV, GGML_OP_CLAMP, GGML_OP_MUL,
+    };
+    static constexpr ggml_op situ[] = {
+        GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_MUL,
+        GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_MUL,
+    };
+
+    const auto * node = gf->nodes[first];
+    const ggml_op * ops;
+    int count;
+    switch (node->op_params[GGML_INKLING_FUSION_PARAM]) {
+        case GGML_INKLING_CLIP: {
+            const bool scaled = node->op == GGML_OP_MUL;
+            ops = clip + (scaled ? 0 : 1);
+            count = scaled ? 9 : 8;
+        } break;
+        case GGML_INKLING_SITU:
+            ops = situ;
+            count = 9;
+            break;
+        default:
+            return 0;
+    }
+    if (first + count > end) {
+        return 0;
+    }
+    int indices[9];
+    for (int i = 0; i < count; ++i) {
+        indices[i] = first + i;
+    }
+    return ggml_can_fuse_subgraph_ext(gf, indices, count, ops, &indices[count - 1], 1) ? count : 0;
+}
+
 void ggml_graph_optimize(ggml_cgraph * gf) {
     constexpr int MAX_FUSE = 16;
 
@@ -385,6 +440,82 @@ void ggml_graph_optimize(ggml_cgraph * gf) {
     // nodes already packed with an earlier node
     std::vector<bool> taken(n, false);
 
+    // Inkling loop control tail (llama_model_inkling2_loop::graph::control): (cur - tanh(f)*cur) + tanh(g)*msg,
+    // as TANH, MUL, SUB, TANH, MUL, ADD. The group is placed at the ADD, so one kernel can compute it after
+    // both projections (ggml_metal_op_inkling_ctrl); its other nodes move down to it, which needs them to be
+    // read by nothing but the group and nothing passed over to write into what they read.
+    std::unordered_map<int, std::array<int, 5>> ctrl_at;
+    {
+        // other models have no such ADD, so they only pay for this first pass
+        const auto is_sub_mul = [](const ggml_tensor * a, const ggml_tensor * b) {
+            return a->op == GGML_OP_SUB && b->op == GGML_OP_MUL;
+        };
+        std::vector<int> candidates;
+        for (int k = 0; k < n; k++) {
+            const ggml_tensor * add = gf->nodes[k];
+            if (add->op == GGML_OP_ADD && add->type == GGML_TYPE_F32 && add->src[0] && add->src[1] &&
+                    (is_sub_mul(add->src[0], add->src[1]) || is_sub_mul(add->src[1], add->src[0]))) {
+                candidates.push_back(k);
+            }
+        }
+        std::unordered_map<const ggml_tensor *, int> index_of;
+        if (!candidates.empty()) {
+            for (int i = 0; i < n; i++) {
+                index_of[gf->nodes[i]] = i;
+            }
+        }
+        const auto is_tanh = [](const ggml_tensor * t) {
+            return t && t->op == GGML_OP_UNARY && ggml_get_unary_op(t) == GGML_UNARY_OP_TANH;
+        };
+        for (int k : candidates) {
+            ggml_tensor * add = gf->nodes[k];
+            ggml_tensor * sub = add->src[0]->op == GGML_OP_SUB ? add->src[0] : add->src[1]->op == GGML_OP_SUB ? add->src[1] : nullptr;
+            ggml_tensor * mg  = sub == add->src[0] ? add->src[1] : add->src[0];
+            if (!sub || mg->op != GGML_OP_MUL) {
+                continue;
+            }
+            ggml_tensor * cur = sub->src[0];
+            ggml_tensor * mf  = sub->src[1];
+            if (mf->op != GGML_OP_MUL) {
+                continue;
+            }
+            ggml_tensor * tf = is_tanh(mf->src[0]) && mf->src[1] == cur ? mf->src[0] : is_tanh(mf->src[1]) && mf->src[0] == cur ? mf->src[1] : nullptr;
+            ggml_tensor * tg = is_tanh(mg->src[0]) ? mg->src[0] : is_tanh(mg->src[1]) ? mg->src[1] : nullptr;
+            if (!tf || !tg || tf == tg) {
+                continue;
+            }
+            ggml_tensor * msg = tg == mg->src[0] ? mg->src[1] : mg->src[0];
+            const ggml_tensor * all[] = { tf, mf, sub, tg, mg, add, cur, msg, tf->src[0], tg->src[0] };
+            bool ok = true;
+            for (const ggml_tensor * t : all) {
+                ok = ok && t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) && ggml_are_same_shape(t, add);
+            }
+            int idx[5] = { -1, -1, -1, -1, -1 };
+            const ggml_tensor * inner[5] = { tf, mf, sub, tg, mg };
+            for (int a = 0; ok && a < 5; a++) {
+                const auto it = index_of.find(inner[a]);
+                ok = it != index_of.end() && it->second < k && !taken[it->second] &&
+                     ggml_node_get_use_count(gf, it->second) == 1 && !(inner[a]->flags & GGML_TENSOR_FLAG_OUTPUT);
+                idx[a] = ok ? it->second : -1;
+            }
+            // nothing passed over writes into the group's inputs
+            const int first = ok ? std::min({ idx[0], idx[1], idx[2], idx[3], idx[4] }) : k;
+            const ggml_tensor * inputs[] = { cur, msg, tf->src[0], tg->src[0] };
+            for (int j = first + 1; ok && j < k; j++) {
+                const ggml_tensor * t = gf->nodes[j];
+                if (ggml_op_is_empty(t->op) || !t->view_src) continue;
+                for (const ggml_tensor * in : inputs) {
+                    const ggml_tensor * base = in->view_src ? in->view_src : in;
+                    if (t->view_src == base) ok = false;
+                }
+            }
+            if (ok) {
+                ctrl_at[k] = { idx[0], idx[1], idx[2], idx[3], idx[4] };
+                for (int a = 0; a < 5; a++) taken[idx[a]] = true;
+            }
+        }
+    }
+
     // fuse nodes:
     // we don't want to make reorders that break fusing, so we first pack all fusable tensors
     //   and perform the reorder over the fused nodes. after the reorder is done, we unfuse
@@ -394,9 +525,21 @@ void ggml_graph_optimize(ggml_cgraph * gf) {
         }
 
         node_info node = {
-            /*.node =*/ gf->nodes[i],
-            /*.fused =*/ {},
+            /*.node      =*/ gf->nodes[i],
+            /*.fused     =*/ {},
+            /*.extra_dst =*/ {},
         };
+
+        const auto ctrl = ctrl_at.find(i);
+        if (ctrl != ctrl_at.end()) {
+            node.node = gf->nodes[ctrl->second[0]];
+            for (int a = 1; a < 5; a++) {
+                node.add_fused(gf->nodes[ctrl->second[a]]);
+            }
+            node.add_fused(gf->nodes[i]);
+            nodes.push_back(std::move(node));
+            continue;
+        }
 
         // keep a one-token gated delta net next to the copy of its new state into the cache, so the
         // kernel can write the state there directly (ggml_metal_op_gated_delta_net)
@@ -477,15 +620,98 @@ void ggml_graph_optimize(ggml_cgraph * gf) {
             }
         }
 
+        // keep a one-token Inkling short convolution together (llama_model_inkling2_loop::graph::convolve):
+        // the CONCAT of the past inputs and the new one, the copy of its tail into the cache, the SSM_CONV,
+        // the residual ADD and the SCALE, with the views between them, so one kernel can compute it
+        // (ggml_metal_op_inkling_conv). The copy must already follow the CONCAT; the later nodes move up,
+        // which needs every input they read to be computed before the CONCAT.
+        if (node.op() == GGML_OP_CONCAT && ggml_get_op_params_i32(node.node, 0) == 0 && node.node->ne[0] == 4 &&
+                node.node->ne[2] == 1 && node.node->ne[3] == 1 && node.node->src[1] && node.node->src[1]->ne[0] == 1) {
+            ggml_tensor * x = node.node;
+            std::vector<int> group;
+            // the tail view and the copy into the cache, with only views in between
+            int j = i + 1;
+            int cpy = -1;
+            for (; j < n && j < i + 8 && !taken[j]; j++) {
+                ggml_tensor * t = gf->nodes[j];
+                if (t->op == GGML_OP_VIEW) {
+                    group.push_back(j);
+                    continue;
+                }
+                if (t->op == GGML_OP_CPY && t->src[0]->view_src == x) {
+                    cpy = j;
+                    group.push_back(j);
+                }
+                break;
+            }
+            // the convolution, its reshape, the residual add and the scale
+            const ggml_op chain[] = { GGML_OP_SSM_CONV, GGML_OP_RESHAPE, GGML_OP_ADD, GGML_OP_SCALE };
+            int found = 0;
+            const ggml_tensor * prev = x;
+            std::vector<int> moved;
+            for (int k = j + 1; cpy >= 0 && found < 4 && k < n && k < i + 64; k++) {
+                ggml_tensor * t = gf->nodes[k];
+                const bool next = t->op == chain[found] && !taken[k] &&
+                    (t->src[0] == prev || (chain[found] == GGML_OP_ADD && t->src[1] == prev));
+                if (next) {
+                    moved.push_back(k);
+                    prev = t;
+                    found++;
+                }
+            }
+            bool ok = found == 4;
+            // every source of a moved node is a weight, an earlier node, or in the group
+            for (size_t a = 0; ok && a < moved.size(); a++) {
+                const ggml_tensor * m = gf->nodes[moved[a]];
+                for (int s = 0; ok && s < GGML_MAX_SRC && m->src[s]; s++) {
+                    const ggml_tensor * src = m->src[s];
+                    bool known = src == x || src->op == GGML_OP_NONE;
+                    for (size_t b = 0; !known && b < a; b++) known = src == gf->nodes[moved[b]];
+                    for (int k = 0; !known && k < i; k++) known = gf->nodes[k] == src;
+                    ok = known;
+                    // no node passed over writes into what it reads
+                    const ggml_tensor * base = src->view_src ? src->view_src : src;
+                    for (int k = j + 1; ok && k < moved[a]; k++) {
+                        const ggml_tensor * t = gf->nodes[k];
+                        if (std::find(moved.begin(), moved.end(), k) != moved.end()) continue;
+                        // views only read; anything else on a view of it writes into it
+                        if (t->view_src == base && !ggml_op_is_empty(t->op)) ok = false;
+                    }
+                }
+            }
+            if (ok) {
+                for (int k : group) {
+                    node.add_fused(gf->nodes[k]);
+                    taken[k] = true;
+                }
+                node.extra_dst.push_back(gf->nodes[cpy]);
+                for (int k : moved) {
+                    node.add_fused(gf->nodes[k]);
+                    taken[k] = true;
+                }
+                nodes.push_back(std::move(node));
+                continue;
+            }
+        }
+
         // fuse only ops that start with these operations
         // can be expanded when needed
-        if (node.op() == GGML_OP_ADD ||
+        const int inkling_fusion = ggml_metal_inkling_fusion_span(gf, i, n);
+        if (inkling_fusion > 0) {
+            for (int k = 1; k < inkling_fusion; ++k) {
+                node.add_fused(gf->nodes[++i]);
+            }
+        } else if (node.op() == GGML_OP_ADD ||
             node.op() == GGML_OP_NORM ||
             node.op() == GGML_OP_RMS_NORM) {
             ops[0] = node.op();
 
             int f = i + 1;
             while (f < n && f < i + MAX_FUSE) {
+                // nodes packed into a group above stay there
+                if (taken[f]) {
+                    break;
+                }
                 // conservatively allow fusing only these ops
                 // can be expanded when needed
                 if (gf->nodes[f]->op != GGML_OP_ADD &&

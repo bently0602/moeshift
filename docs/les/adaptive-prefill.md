@@ -1,7 +1,7 @@
 # Adaptive prefill
 
 MoEShift uses different expert-memory budgets for reading a prompt (prefill)
-and generating a reply (decode). Both [supported architectures](../architecture.md#supported-llm-architectures)
+and generating a reply (decode). The [supported SSD architectures](../architecture.md#supported-llm-architectures)
 use this path on Apple Silicon with Metal. Inference parallelism is fixed to one.
 
 ## Configuration
@@ -13,7 +13,7 @@ Edit the model profile in `~/.config/moeshift/config.json`:
 | `args.prefill-max-tokens` | `3072` | Maximum logical batch and physical microbatch size. Smaller batches reduce peak working memory. |
 | `args.moe-prefill-bank` | `512` / `256` | Shared expert slots used by prefill batches that do not use the pipeline (under 1,024 tokens, or with the pipeline off). A larger bank can reduce SSD reads, using more memory. |
 | `args.moe-decode-bank` | `0` | Shared expert slots retained during decode; must be smaller than the prefill bank. Per-layer decode windows remain allocated separately. |
-| `env.LLAMA_MOE_PREFILL_PIPELINE` | `1` | Read whole layers ahead into a staging buffer and compute batches of 1,024 tokens or more from it. `0` uses the shared bank for every batch. |
+| `env.LLAMA_MOE_PREFILL_PIPELINE` | `1` | Read whole layers ahead into a staging buffer and compute batches of 1,024 tokens or more from it. `0` uses the shared bank for every batch. Qwen only: Inkling 2 Mini always uses the shared bank, and allocates no staging buffer. |
 
 The three `args` entries also accept CLI overrides with the corresponding
 `--` names. Runtime tuning is read from JSON, not inherited shell exports.
@@ -31,7 +31,9 @@ previous one (`checkpoint_min_step` 0), and does not split the batch before the
 latest user message, whose checkpoint the end checkpoint would replace anyway. Batches of 1,024 tokens or more use the prefill
 pipeline (below). Smaller ones read only the experts they use into the shared
 bank, which is reused across layers: 512 slots cover Flash Next's 512 experts;
-256 cover Qwen3.6's 256 experts.
+256 cover Qwen3.6's 256 experts. Inkling 2 Mini's 128-slot bank serves every
+prefill batch; with several bounded reads of adjacent experts, it reads a run of
+experts with one vectored read.
 
 There are three expert memory phases: decode (per-layer windows), prefill (the
 shared bank) and staged prefill (the pipeline's staging buffer). Before

@@ -84,21 +84,60 @@
         "cache-type-v": "f16",
         "threads": 10,
         "no-mmap": true,
-        "spec-type": "ngram-simple",
-        "spec-draft-n-max": 1,
+        "spec-type": "ngram-simple,draft-dspark",
+        "spec-draft-model": "/path/to/Qwen3.6-35B-A3B-DSpark-Q4_K_M.gguf",
+        "spec-draft-n-max": 2,
+        "spec-draft-p-min": "0.5",
         "alias": "qwen-3.6-35b-a3b-q6-xl"
+      },
+      "env": {
+        "LLAMA_MOE_QUIET": 1,
+        "LLAMA_GPU_KEEPALIVE": 1,
+        "LLAMA_MOE_DECODE_WINDOW": 18,
+        "LLAMA_MOE_LOOKAHEAD_PREFETCH": 1,
+        "LLAMA_MOE_PREFETCH_READ": 4,
+        "LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH": 6,
+        "LLAMA_MOE_PREFILL_PIPELINE": 1,
+        "LLAMA_MOE_PROTECTED_SLOTS": 0,
+        "LLAMA_MOE_DECODE_ROWS": 3,
+        "LLAMA_DFLASH_SHARE_EMBD": 1,
+        "GGML_METAL_FA_GROUP_HEADS": 1
+      }
+    },
+    "inkling-2-mini-rco-gsq-iq3-s": {
+      "args": {
+        "model": "/path/to/Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf",
+        "moe-experts": "/path/to/experts",
+        "ctx-size": 131072,
+        "ctx-checkpoints": 1,
+        "cache-ram": 4096,
+        "prefill-max-tokens": 3072,
+        "moe-prefill-bank": 128,
+        "moe-decode-bank": 0,
+        "n-gpu-layers": 99,
+        "flash-attn": "on",
+        "cache-type-k": "q8_0",
+        "cache-type-v": "q8_0",
+        "threads": 8,
+        "no-mmap": true,
+        "spec-type": "ngram-simple,draft-dspark",
+        "spec-draft-model": "/path/to/dspark-Inkling-2-Mini-Q8_0.gguf",
+        "spec-draft-n-max": 2,
+        "spec-draft-p-min": "0.6",
+        "alias": "inkling-2-mini-rco-gsq-iq3-s"
       },
       "env": {
         "LLAMA_MOE_QUIET": 1,
         "LLAMA_GPU_KEEPALIVE": 1,
         "LLAMA_MOE_DECODE_WINDOW": 12,
         "LLAMA_MOE_LOOKAHEAD_PREFETCH": 1,
-        "LLAMA_MOE_PREFETCH_READ": 4,
-        "LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH": 6,
+        "LLAMA_MOE_PREFETCH_READ": 2,
+        "LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH": 3,
         "LLAMA_MOE_PREFILL_PIPELINE": 1,
-        "LLAMA_MOE_PROTECTED_SLOTS": 0,
-        "LLAMA_MOE_DECODE_ROWS": 2,
-        "GGML_METAL_FA_GROUP_HEADS": 1
+        "LLAMA_MOE_PROTECTED_SLOTS": 9,
+        "LLAMA_MOE_DECODE_ROWS": 3,
+        "GGML_METAL_N_CB": 2,
+        "GGML_METAL_MV_EXACT_ROWS": 1
       }
     }
   }

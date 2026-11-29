@@ -1102,6 +1102,7 @@ json oaicompat_chat_params_parse(
         }
         if (enable_thinking_kwarg.empty() && !body.contains("thinking_budget_tokens")) {
             inputs.enable_thinking = inputs.enable_thinking && effort_thinking;
+            inputs.reasoning_effort = effort;
         } else {
             effort_budget = -1;
         }

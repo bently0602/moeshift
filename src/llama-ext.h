@@ -122,3 +122,5 @@ LLAMA_API llama_context * llama_get_ctx_other(struct llama_context * ctx);
 LLAMA_API const int32_t * llama_model_target_layer_ids  (const struct llama_model * model);
 // returns the number of extracted layers from target model
 LLAMA_API uint32_t        llama_model_target_layer_ids_n(const struct llama_model * model);
+// DFlash/DSpark draft that takes the raw target features (per-layer context mix, no fc encoder: Inkling2)
+LLAMA_API bool            llama_model_dflash_raw_features(const struct llama_model * model);

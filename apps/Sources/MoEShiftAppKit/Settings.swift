@@ -165,21 +165,31 @@ struct InstalledModel: Equatable {
     let gguf: URL
     let experts: URL
     let stripped: Bool
+    /// The spec's draft model, once it is in the model folder (the download checks its SHA-256).
+    var draft: URL? = nil
 
     static func find(spec: ModelSpec, in folder: String) -> InstalledModel? {
         let base = URL(fileURLWithPath: folder)
         let experts = base.appendingPathComponent("experts")
         let fm = FileManager.default
         guard fm.fileExists(atPath: experts.appendingPathComponent("manifest.json").path) else { return nil }
+        let draft = draftURL(spec: spec, in: base)
         let stripped = base.appendingPathComponent(spec.strippedName)
         if fm.fileExists(atPath: stripped.path) {
-            return InstalledModel(gguf: stripped, experts: experts, stripped: true)
+            return InstalledModel(gguf: stripped, experts: experts, stripped: true, draft: draft)
         }
         let shards = spec.files.map { base.appendingPathComponent($0.name) }
         let complete = zip(shards, spec.files).allSatisfy { url, file in
             ((try? fm.attributesOfItem(atPath: url.path))?[.size] as? Int64) == file.size
         }
-        return complete ? InstalledModel(gguf: shards[0], experts: experts, stripped: false) : nil
+        return complete ? InstalledModel(gguf: shards[0], experts: experts, stripped: false, draft: draft) : nil
+    }
+
+    static func draftURL(spec: ModelSpec, in folder: URL) -> URL? {
+        guard let draft = spec.draft else { return nil }
+        let url = folder.appendingPathComponent(draft.file.name)
+        let size = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? Int64
+        return size == draft.file.size ? url : nil
     }
 }
 
@@ -209,6 +219,19 @@ enum OriginalGGUF {
 
 /// Writes the router configuration from the bundled profile and the user's choices.
 enum ConfigWriter {
+    /// Until its draft model is downloaded, a profile drafts from repeated text alone, with the
+    /// settings measured before the draft (MACM5MAX36GB.md, DSpark drafting for Qwen3.6 and for
+    /// Inkling); the same fallback as tools/moe/onboarding.py.
+    static func withoutDraft(args: inout [String: Any], env: inout [String: Any]) {
+        args["spec-type"] = "ngram-simple"
+        args["spec-draft-n-max"] = 1
+        args["spec-draft-model"] = nil
+        args["spec-draft-p-min"] = nil
+        env["LLAMA_MOE_DECODE_ROWS"] = 2
+        env["LLAMA_MOE_DECODE_WINDOW"] = 12
+        env["LLAMA_DFLASH_SHARE_EMBD"] = nil
+    }
+
     static func profileTemplate() throws -> URL {
         if let url = Bundle.main.url(forResource: "moeshift", withExtension: "json") { return url }
         throw AppError("The app bundle has no moeshift.json; build it with apps/build.sh.")
@@ -224,6 +247,15 @@ enum ConfigWriter {
         }
         args["model"] = model.gguf.path
         args["moe-experts"] = model.experts.path
+        if spec.draft != nil {
+            if let draft = model.draft {
+                args["spec-draft-model"] = draft.path
+            } else {
+                var env = profile["env"] as? [String: Any] ?? [:]
+                withoutDraft(args: &args, env: &env)
+                profile["env"] = env
+            }
+        }
         args["reasoning-effort"] = settings.reasoningEffort ?? spec.defaultReasoningEffort
         if let size = settings.contextSize { args["ctx-size"] = size }
         for (key, value) in [("reasoning-budget-low", settings.lowBudget), ("reasoning-budget-medium", settings.mediumBudget),

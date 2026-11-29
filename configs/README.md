@@ -1,12 +1,29 @@
 # MoEShift configuration
 
-The [standard template](moeshift.json) includes the three tested model profiles:
+The [standard template](moeshift.json) includes the four tested model profiles:
 
-| Model ID and alias | Prefill slots | Protected slots per layer |
+| Model ID and alias | Prefill slots | Protected slots per layer or visit |
 |---|---:|---:|
 | `qwen-3.8-flash-next-rco-gsq-iq3-xxs` | 512 | 0 |
 | `qwen-3.8-flash-next-coder-rco-gsq-iq1-m` | 256 | 0 |
 | `qwen-3.6-35b-a3b-q6-xl` | 256 | 0 |
+| `inkling-2-mini-rco-gsq-iq3-s` | 128 | 9 |
+
+The Inkling 2 Mini profile keeps the settings upstream tuned for it (3,072-token prefill batches,
+prefetch depth 3), with 9 protected slots instead of 6 (so the narrowest window holds a 3-row
+check), n-gram drafting as the Qwen profiles, and ISTA-DASLab's DSpark draft where the text does not
+repeat (up to two drafted tokens, each at least 0.6 probability): set `args.spec-draft-model` to `dspark-Inkling-2-Mini-Q8_0.gguf` from
+[the model's repository](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF/resolve/f0da1097633dd7c2f5733e4077cff861be122245/dspark-Inkling-2-Mini-Q8_0.gguf?download=true)
+(0.40 GB; first-run setup and the Inkling app download it), or use the n-gram settings below. Its prefill always uses the
+shared bank, because only the Qwen graphs read the staged layers of the prefill pipeline.
+
+The Qwen3.6 profile also drafts with a DSpark draft model where the text does not repeat
+(`spec-type: ngram-simple,draft-dspark`): set `args.spec-draft-model` to
+`Qwen3.6-35B-A3B-DSpark-Q4_K_M.gguf` from
+[Anbeeld/Qwen3.6-35B-A3B-DSpark-GGUF](https://huggingface.co/Anbeeld/Qwen3.6-35B-A3B-DSpark-GGUF/resolve/c906bddc2f2177c7881fe1bdd0d8db77cb5cd1a7/Qwen3.6-35B-A3B-DSpark-Q4_K_M.gguf?download=true)
+(0.57 GB; first-run setup and the A3B app download it). Without its draft, a profile uses the n-gram settings:
+`spec-type: ngram-simple`, `spec-draft-n-max: 1`, no `spec-draft-model` or `spec-draft-p-min`,
+`LLAMA_MOE_DECODE_ROWS: 2`, `LLAMA_MOE_DECODE_WINDOW: 12`, no `LLAMA_DFLASH_SHARE_EMBD`.
 
 ## Manual setup
 
@@ -18,6 +35,7 @@ The [standard template](moeshift.json) includes the three tested model profiles:
    | ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF · IQ3_XXS | [Shard 1](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/resolve/main/IQ3_XXS/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf?download=true) and [shard 2](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/resolve/main/IQ3_XXS/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf?download=true) |
    | ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF · IQ1_M (256 of 512 experts) | [Shard 1](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF/resolve/main/IQ1_M/Qwen3.8-Flash-Next-GSQ-RCO-IQ1_M-00001-of-00002.gguf?download=true) and [shard 2](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF/resolve/main/IQ1_M/Qwen3.8-Flash-Next-GSQ-RCO-IQ1_M-00002-of-00002.gguf?download=true) (the same file as Flash Next's shard 2) |
    | unsloth/Qwen3.6-35B-A3B-GGUF · UD-Q6_K_XL | [Single GGUF](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF/resolve/main/Qwen3.6-35B-A3B-UD-Q6_K_XL.gguf?download=true) |
+   | ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF · IQ3_S | [Single GGUF](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF/resolve/f0da1097633dd7c2f5733e4077cff861be122245/Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf?download=true) (the revision the wizard pins) |
 
 2. Prepare and verify the experts. For a Homebrew install, the example below
    assumes the Qwen3.6 GGUF is in Downloads. Adjust `MODEL` for your file
@@ -77,7 +95,8 @@ single source of runtime tuning: shell variables starting with `LLAMA_`, `GGML_`
 `LES_` and `MB_` are not inherited by inference workers. Parallelism is fixed to
 1.
 
-All shipped profiles use a 12-slot decode window and no protected slots; Flash Next and Flash Next
+All shipped profiles use a 12-slot decode window (18 for Qwen3.6 with its draft model) and no
+protected slots; Flash Next and Flash Next
 Coder (whose profile is Flash Next's with a 256-slot prefill bank, not tuned separately) predict
 8 experts and read 8, Qwen3.6 predicts 6 and reads 4. Positive protected slots require window 12,
 enabled prefetch and a prediction depth of 1–16. The policy scores actual router demand with a 32-step
@@ -102,18 +121,21 @@ half-life; it does not change routing top-k, expert weights or precision.
 | `args.cache-type-k`, `args.cache-type-v` | `q8_0` for Flash Next, `f16` for Qwen3.6. The Qwen4Exp indexer stores keys only, always as `bf16` whatever these say: its keys are cached before their norm and outgrow `f16`'s range, which raised perplexity 2.5–4% at 32k context. On the M5 Max 36 GB, `q8_0` against `f16`: half the KV memory (12.8 against 24 KiB per token, about 1.4 GB less at 120k tokens), prompts 3% (6k tokens) to 9% (120k) slower, generation unchanged, perplexity unchanged at 4k context and at 32k on prose (−0.05% ± 0.04) ([measurements](../MACM5MAX36GB.md#kv-cache-type-and-the-indexer-cache-x1)). Qwen3.6 (dense attention in 10 of 40 layers, 20 KiB per token at `f16`) unpacks every `q8_0` key and value once per query head while generating: `f16` with `GGML_METAL_FA_GROUP_HEADS` generated 33% faster at 42k tokens of context (31.3 against 23.5 tok/s), about 1% slower after a short prompt and the same at 6k, with 12% faster 42k prompts, for 9.4 KiB more per token (+0.45 GB footprint at 42k); against `f16`, `q8_0` gave the same perplexity at 32k on prose (+0.03% ± 0.02, mean KLD 0.0014) ([measurements](../MACM5MAX36GB.md#qwen36-decode-profile-and-attention-a2)) |
 | `args.no-mmap` | `true`; explicit reads for Qwen weights |
 | `args.hc-type` | `q8_0` for Flash Next; unset (`bf16`) for Qwen3.6. Set `bf16` to restore the GGUF's weights. Flash Next only: `q8_0` converts the bf16 hyper-connection weights (1.2 GB) to Q8_0 while loading, so each token reads about 0.56 GB less and that memory goes to the file cache. **Changes output:** against `bf16`, mean KL divergence 0.0104 and 96.6% of next tokens the same, where storing the same values in another format already gives 0.0044 and 97.7%; perplexity unchanged within noise. On the M5 Max 36 GB: 4–6% faster generation where the output stayed the same, 564 MB less memory ([measurements](../MACM5MAX36GB.md#q8_0-hyper-connection-weights-b2-hc-type-uncommitted)). Requires `no-mmap` |
-| `env.LLAMA_MOE_DECODE_WINDOW` | `12` decode slots per layer; with the prefetch slots that is 20 for Flash Next (8) and 18 for Qwen3.6 (6) |
+| `env.LLAMA_MOE_DECODE_WINDOW` | `12` decode slots per layer; with the prefetch slots that is 20 for Flash Next (8) and 18 for Qwen3.6 (6). Qwen3.6 with its draft model: `18` (24 slots), so its 3-row checks stay in the decode phase |
 | `env.LLAMA_MOE_PROTECTED_SLOTS` | `0`: additional protected slots per layer; `0` disables the protected tier. On the M5 Max 36 GB, `0` made Flash Next generate about 1% faster, read 16% less from the SSD and use 1.9 GB less memory while generating, because macOS's file cache already held the protected experts ([measurements](../MACM5MAX36GB.md#protected-decode-slots-p0)). For Qwen3.6, `0` with prediction depth 6 used 2.3 GB less footprint and processed prompts faster ([measurements](../MACM5MAX36GB.md#qwen36-35b-a3b-profile-a1)) |
 | `env.LLAMA_MOE_LOOKAHEAD_PREFETCH` | `1`; enable predictive expert reads |
 | `env.LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH`, `env.LLAMA_MOE_PREFETCH_READ` | Flash Next: predict `8` experts, read `8` ([prefetch depth](../MACM5MAX36GB.md#prefetch-depth-n1)). Qwen3.6: predict `6`, read `4`. Default: predict `3`, read `2` |
 | `env.LLAMA_MOE_LATE_PREFETCH`, `env.LLAMA_MOE_LATE_READ` | Unset (off). Flash Next only: route each next layer on the previous layer's output and read up to `LATE_READ` (default all) of its `LATE_PREFETCH` best guesses while its attention runs; `8` and `8` measured +1.8% generation after a short prompt, with identical output. Replaces the lookahead guess for one-token steps (see [late prefetch](../docs/les/late-prefetch.md)) |
 | `env.LLAMA_MOE_LATE_MIX` | `0`; `1` makes late guesses with the next layer's full hyper-connection mix (more accurate, more GPU work) |
-| `env.LLAMA_MOE_DECODE_ROWS` | `2` for all profiles (default `1` token per decode step); up to the narrowest window divided by the experts per token (10 for Flash Next, 8 for Qwen3.6) lets batches of a few tokens, such as speculative checks, stay in the decode phase. Flash Next's 20-slot window and Qwen3.6's 18-slot window allow 2; protected slots raise it |
-| `args.spec-type`, `args.spec-draft-model`, `args.spec-draft-n-max`, `args.spec-draft-n-min`, `args.spec-draft-p-min`, `args.spec-draft-ngl` | All profiles draft from repeated text with `spec-type: ngram-simple` and `spec-draft-n-max: 1`, checked as 2-row steps. **Changes output** on some prompts (2-row checks round differently from 1-row steps). On the M5 Max 36 GB: +12–24% generation when the output copies its context (files, configs, edits), unchanged on prose ([Flash Next](../MACM5MAX36GB.md#n-gram-drafting-on-agent-style-output-n2-measurement), [Qwen3.6](../MACM5MAX36GB.md#qwen36-35b-a3b-profile-a1)). Unset by default. `spec-draft-p-min` drafts only tokens the draft model gives at least that probability (over its top 10 candidates). Speculative decoding needs `LLAMA_MOE_DECODE_ROWS` of 2 or more, and drafts are capped at rows − 1 tokens (see [speculative decoding](../docs/les/speculative-decoding.md)) |
+| `env.LLAMA_MOE_DECODE_ROWS` | `2` for Flash Next and the Coder, `3` for Qwen3.6 and Inkling with their draft models (default `1` token per decode step); up to the narrowest window divided by the experts per token (10 for Flash Next, 8 for Qwen3.6) lets batches of a few tokens, such as speculative checks, stay in the decode phase. Flash Next's 20-slot window and Qwen3.6's 18-slot window allow 2; protected slots raise it |
+| `args.spec-type`, `args.spec-draft-model`, `args.spec-draft-n-max`, `args.spec-draft-n-min`, `args.spec-draft-p-min`, `args.spec-draft-ngl` | All profiles draft from repeated text with `spec-type: ngram-simple` and `spec-draft-n-max: 1`, checked as 2-row steps. Qwen3.6 adds its DSpark draft model (`ngram-simple,draft-dspark`, `spec-draft-n-max: 2`, `spec-draft-p-min: 0.5`): drafters are tried in that order, so the draft model guesses only where n-gram has nothing; on the M5 Max 36 GB +2–16% generation on all 8 measured tasks against n-gram alone, prompts about 12% slower, 1.9 GB more memory, 3-row checks within mean KLD 0.0002 of 1-row decode ([measurements](../MACM5MAX36GB.md#dspark-drafting-for-qwen36-uncommitted)). Inkling adds ISTA-DASLab's DSpark draft (`ngram-simple,draft-dspark`, `spec-draft-n-max: 2`, `spec-draft-p-min: 0.6`, which for this draft without a confidence head is its own probability of each token; 3-row checks, 9 protected slots): at its default sampling about +17% over no drafting with one drafted token (n-gram alone: +9%), and +6.7% more with two; the same output as n-gram drafting alone when greedy; 1.3 GB more footprint ([measurements](../MACM5MAX36GB.md#dspark-drafting-for-inkling-uncommitted)). **Changes output** on some prompts (2-row checks round differently from 1-row steps). On the M5 Max 36 GB: +12–24% generation when the output copies its context (files, configs, edits), unchanged on prose ([Flash Next](../MACM5MAX36GB.md#n-gram-drafting-on-agent-style-output-n2-measurement), [Qwen3.6](../MACM5MAX36GB.md#qwen36-35b-a3b-profile-a1)). Unset by default. `spec-draft-p-min` drafts only tokens the draft model gives at least that probability (over its top 10 candidates). Speculative decoding needs `LLAMA_MOE_DECODE_ROWS` of 2 or more, and drafts are capped at rows − 1 tokens (see [speculative decoding](../docs/les/speculative-decoding.md)) |
 | `env.LLAMA_MOE_PREFILL_PIPELINE` | `1`; batches of 1,024 tokens or more read whole layers ahead into a staging buffer (two layers' size) and compute from it, overlapping reads with computation; `0` uses the shared bank, which is slower for long prompts |
 | `env.GGML_METAL_FA_GROUP_HEADS` | Unset (off). Qwen3.6: `1`. While generating, attention runs the query heads that share a KV head in one Metal threadgroup, so they read each cached key and value through the same GPU core's cache; same results bit for bit. Only for 256-wide `f16` or `q8_0` caches with a shared mask; it helps `f16` (−29% attention time at 42k tokens, +5% generation) and not `q8_0`. Off for Flash Next, whose output and speed it does not change ([measurements](../MACM5MAX36GB.md#qwen36-decode-profile-and-attention-a2)) |
+| `env.LLAMA_DFLASH_SHARE_EMBD` | Unset (off). Qwen3.6: `1`. A DFlash/DSpark draft model skips loading its own token embedding and reads the target's. Only for drafts whose table is a copy of the target's: the Qwen3.6 draft's Q8_0 table is byte for byte the target's (540 MB saved). Memory the draft takes comes out of the file cache, so the target reads more experts from the SSD: with the shared table and 64-token draft batches the SSD read 105 GB instead of 132 GB over the same requests ([measurements](../MACM5MAX36GB.md#dspark-drafting-for-qwen36-uncommitted)) |
+| `env.GGML_METAL_N_CB` | Unset (`1`). Inkling 2 Mini: `2`. Each Metal graph split encodes its first part on the calling thread and the rest on this many threads, one command buffer each; boundaries fall on matrix multiplications, so the output is the same. Inkling encodes about 250 nodes per layer visit, 49 times per token, while the GPU waits: `2` made it generate 39% faster (23.1 → 32.2 tok/s), prompts unchanged. `1`–`8`. Unset for the Qwen profiles, where `2` changed nothing ([measurements](../MACM5MAX36GB.md#encoding-threads-for-inkling-uncommitted)) |
+| `env.GGML_METAL_MV_EXACT_ROWS` | Unset (off). Inkling 2 Mini: `1`. Mat-vecs of a few input rows (a speculative check) use the plain kernel, which computes each row as it computes a single one, instead of the small-batch kernel. Together with the multi-token L2 clip fusion, Inkling's 2-row checks give the same logits as single-token decode, bit for bit ([measurements](../MACM5MAX36GB.md#exact-multi-row-steps-for-inkling-uncommitted)); without it they differed by a mean KLD of 0.0033 (97.8% same next token), and Inkling's checks were faster with it. Unset for the Qwen profiles, whose K-quant checks the small-batch kernel speeds up ([measurements](../MACM5MAX36GB.md#speculative-decoding-for-inkling-uncommitted)) |
 | `env.LLAMA_GPU_KEEPALIVE` | `1`; keep the GPU active while the worker exists; `0` disables it |
-| `env.LLAMA_MOE_QUIET` | `1`; suppress expert diagnostics; `0` enables them |
+| `env.LLAMA_MOE_QUIET` | `1` suppress expert diagnostics; `0` enables them. |
 
 Use the argument names as CLI overrides (`--ctx-size`, `--threads`, etc.).
 `--no-mmap true/false` overrides its JSON boolean. Cache overrides are
