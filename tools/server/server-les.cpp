@@ -6,6 +6,7 @@
 #include "server-http.h"
 #include "server-les-experts.h"
 #include "server-les-router.h"
+#include "server-tools.h"
 
 #include "arg.h"
 #include "common.h"
@@ -205,10 +206,32 @@ int main(int argc, char ** argv) {
 
     int result = 0;
 
+    // A request the handler rejects gets a JSON error with its status (400 for an invalid request),
+    // as in llama.cpp's server, instead of the HTTP layer's plain-text 500.
+    const auto with_errors = [](server_http_context::handler_t handler) -> server_http_context::handler_t {
+        return [handler = std::move(handler)](const server_http_req & req) -> server_http_res_ptr {
+            json error;
+            try {
+                return handler(req);
+            } catch (const std::invalid_argument & e) {
+                error = format_error_response(e.what(), ERROR_TYPE_INVALID_REQUEST);
+            } catch (const std::exception & e) {
+                error = format_error_response(e.what(), ERROR_TYPE_SERVER);
+            } catch (...) {
+                error = format_error_response("unknown error", ERROR_TYPE_SERVER);
+            }
+            auto res = std::make_unique<server_http_res>();
+            res->status = error.value("code", 500);
+            res->data = json{{"error", error}}.dump();
+            return res;
+        };
+    };
+
     {
         server_context ctx;
         server_routes routes(params, ctx);
         server_http_context http;
+        server_tools tools;
 
         if (!http.init(params)) {
             std::cerr << "moeshift: HTTP initialization failed\n";
@@ -217,49 +240,65 @@ int main(int argc, char ** argv) {
             // OpenAI-compatible endpoints.
             http.get(
                 "/health",
-                routes.get_health
+                with_errors(routes.get_health)
             );
 
             http.get(
                 "/v1/models",
-                routes.get_models
+                with_errors(routes.get_models)
             );
 
             // Read by the web chat, which the router serves at /.
             http.get(
                 "/props",
-                routes.get_props
+                with_errors(routes.get_props)
             );
 
             http.get(
                 "/slots",
-                routes.get_slots
+                with_errors(routes.get_slots)
             );
+
+            // The web chat's built-in tools (`tools`), which the router forwards from its page.
+            tools.setup(params.server_tools);
+            const auto tools_route = [&](server_http_context::handler_t handler) {
+                return with_errors([&, handler = std::move(handler)](const server_http_req & req) -> server_http_res_ptr {
+                    if (!les_tools_request_allowed(req.headers, false)) {
+                        auto res = std::make_unique<server_http_res>();
+                        res->status = 403;
+                        res->data = json{{"error", format_error_response("Tools can only be called from the web chat", ERROR_TYPE_PERMISSION)}}.dump();
+                        return res;
+                    }
+                    return handler(req);
+                });
+            };
+            http.get("/tools", tools_route(tools.handle_get));
+            http.post("/tools", tools_route(tools.handle_post));
 
             http.post(
                 "/v1/chat/completions",
-                routes.post_chat_completions
+                with_errors(routes.post_chat_completions)
             );
 
             http.post(
                 "/v1/completions",
-                routes.post_completions_oai
+                with_errors(routes.post_completions_oai)
             );
 
             // OpenAI Responses and Anthropic Messages, converted to chat completions.
             http.post(
                 "/v1/responses",
-                routes.post_responses_oai
+                with_errors(routes.post_responses_oai)
             );
 
             http.post(
                 "/v1/messages",
-                routes.post_anthropic_messages
+                with_errors(routes.post_anthropic_messages)
             );
 
             http.post(
                 "/v1/messages/count_tokens",
-                routes.post_anthropic_count_tokens
+                with_errors(routes.post_anthropic_count_tokens)
             );
 
             // Load the model through the existing

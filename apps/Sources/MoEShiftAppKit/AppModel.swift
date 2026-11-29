@@ -11,7 +11,10 @@ final class AppModel: ObservableObject {
     let preparer: Preparer
 
     @Published var settings: AppSettings {
-        didSet { if settings != oldValue { try? store.save(settings) } }
+        didSet {
+            if settings != oldValue { try? store.save(settings) }
+            if settings.imageInput, !oldValue.imageInput { fetchVisionIfNeeded() }
+        }
     }
     /// The settings as loaded, for the self-test to restore.
     private(set) var saved: AppSettings
@@ -21,6 +24,8 @@ final class AppModel: ObservableObject {
     @Published var portText = ""
     @Published private(set) var portProblem: String?
     @Published var showLog = false
+    /// What the image input download is doing, for the setting's caption; nil when idle.
+    @Published private(set) var visionStatus: String?
 
     init(spec: ModelSpec) {
         self.spec = spec
@@ -66,6 +71,7 @@ final class AppModel: ObservableObject {
             return
         }
         fetchDraftIfMissing(installed)
+        fetchVisionIfNeeded()
         do {
             try ConfigWriter.write(spec: spec, model: installed, settings: settings, store: store)
         } catch {
@@ -96,6 +102,38 @@ final class AppModel: ObservableObject {
                 log.note("— draft model download failed: \(error.localizedDescription)")
                 draftTask = nil
             }
+        }
+    }
+
+    private var visionTask: Task<Void, Never>?
+
+    /// With image input on, downloads the vision encoder into the model folder in the background; the
+    /// engine loads it from its next start and serves text only until then.
+    private func fetchVisionIfNeeded() {
+        guard settings.imageInput, let vision = spec.vision, visionTask == nil,
+              InstalledModel.fileURL(vision, in: URL(fileURLWithPath: settings.modelFolder)) == nil else { return }
+        let destination = URL(fileURLWithPath: settings.modelFolder).appendingPathComponent(vision.file.name)
+        engine.log.note("— downloading the vision encoder \(vision.file.name) (\(formatBytes(vision.file.size))) for image input; it is used from the next start")
+        visionStatus = "Downloading the image model (\(formatBytes(vision.file.size)))…"
+        let log = engine.log
+        visionTask = Task {
+            do {
+                try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try await Downloader(url: vision.url, destination: destination, size: vision.file.size,
+                                     sha256: vision.file.sha256) { [weak self] progress in
+                    Task { @MainActor in
+                        self?.visionStatus = String(format: "Downloading the image model: %.0f%%",
+                                                    Double(progress.done) * 100 / Double(max(progress.total, 1)))
+                    }
+                }.run()
+                log.note("— vision encoder ready; image input works from the next start")
+                visionStatus = engine.state.isRunning ? "Ready. Restart the engine to use it." : nil
+                refreshInstalled()
+            } catch {
+                log.note("— vision encoder download failed: \(error.localizedDescription)")
+                visionStatus = "The download failed: \(error.localizedDescription)"
+            }
+            visionTask = nil
         }
     }
 

@@ -267,7 +267,8 @@ class RouterTest(unittest.TestCase):
             self.stop()
 
     def test_worker_rejects_speculative_options(self):
-        for option in ("--spec-type", "--model-draft", "--parallel"):
+        # spec-type and the spec-draft-* options are profile options; the others stay rejected
+        for option in ("--model-draft", "--draft-max", "--parallel"):
             result = subprocess.run([BINARY, "--worker", option, "none"],
                                     capture_output=True, timeout=5)
             self.assertEqual(result.returncode, 1)

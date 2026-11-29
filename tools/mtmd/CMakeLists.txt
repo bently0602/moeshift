@@ -37,6 +37,7 @@ add_library(mtmd
             models/mimovl.cpp
             models/qwen3a.cpp
             models/step3vl.cpp
+            models/inkling2v.cpp
             models/siglip.cpp
             models/whisper-enc.cpp
             models/deepseekocr.cpp

@@ -463,6 +463,12 @@ struct mtmd_context {
                             "    https://github.com/ggml-org/llama.cpp/pull/13282\n", __func__);
                     image_preproc = std::make_unique<mtmd_image_preprocessor_llava_uhd>(ctx_v);
                 } break;
+            case PROJECTOR_TYPE_INKLING2V:
+                {
+                    // the chat template code gives the image its own message block
+                    img_beg = "<|content_image|>";
+                    image_preproc = std::make_unique<mtmd_image_preprocessor_inkling2v>(ctx_v);
+                } break;
             case PROJECTOR_TYPE_STEP3VL:
                 {
                     // Step3 format:

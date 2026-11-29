@@ -90,6 +90,16 @@ struct MainView: View {
                         }
                     }
                 }
+                if model.settings.webChat {
+                    Toggle("Let the chat run commands and change files", isOn: $model.settings.chatWriteTools)
+                        .disabled(locked || (model.settings.shareOnNetwork && !model.settings.requireAPIKey))
+                    Text(model.settings.shareOnNetwork && !model.settings.requireAPIKey
+                         ? "The chat's tools are off while the network can use the model without the API key."
+                         : model.settings.chatWriteTools
+                         ? "The model can also run shell commands and write or edit files on this Mac, as you. The chat asks before each one\(model.settings.shareOnNetwork ? "; anyone with the API key can use them" : "")."
+                         : "The chat's tools can read and search files on this Mac and tell the date; the chat asks before each use. Turn this on to also let it run commands and change files.")
+                        .font(.caption).foregroundStyle(model.settings.chatWriteTools ? .orange : .secondary)
+                }
                 Text(model.settings.webChat
                      ? (model.settings.engineAPIKey != nil
                         ? "Open Chat opens a chat page in your browser once the model is ready. The page asks for the API key once."
@@ -152,6 +162,14 @@ struct MainView: View {
                 .disabled(locked)
                 Text("The longest conversation the engine accepts: prompt, thinking and answer together. Longer requests are refused, and an answer that reaches the limit is cut off. Memory grows with the conversation, so a lower limit caps it.")
                     .font(.caption).foregroundStyle(.secondary)
+                if let vision = model.spec.vision {
+                    Toggle("Image input", isOn: $model.settings.imageInput)
+                        .disabled(locked)
+                    Text(model.visionStatus ?? (model.settings.imageInput
+                         ? "The model can read pictures you attach in the chat or send from a client. Uses about 0.7 GB more memory while the engine runs."
+                         : "Off: text only. Turning it on downloads the \(formatBytes(vision.file.size)) image model once."))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 Button("Change model files…") { model.showingSetup = true }.disabled(locked)
             }
 

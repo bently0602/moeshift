@@ -21,6 +21,7 @@
         "hc-type": "q8_0",
         "spec-type": "ngram-simple",
         "spec-draft-n-max": 1,
+        "tools": "read_file,file_glob_search,grep_search,get_datetime",
         "alias": "qwen-3.8-flash-next-rco-gsq-iq3-xxs"
       },
       "env": {
@@ -54,6 +55,7 @@
         "hc-type": "q8_0",
         "spec-type": "ngram-simple",
         "spec-draft-n-max": 1,
+        "tools": "read_file,file_glob_search,grep_search,get_datetime",
         "alias": "qwen-3.8-flash-next-coder-rco-gsq-iq1-m"
       },
       "env": {
@@ -88,6 +90,7 @@
         "spec-draft-model": "/path/to/Qwen3.6-35B-A3B-DSpark-Q4_K_M.gguf",
         "spec-draft-n-max": 2,
         "spec-draft-p-min": "0.5",
+        "tools": "read_file,file_glob_search,grep_search,get_datetime",
         "alias": "qwen-3.6-35b-a3b-q6-xl"
       },
       "env": {
@@ -120,10 +123,12 @@
         "cache-type-v": "q8_0",
         "threads": 8,
         "no-mmap": true,
+        "image-max-tokens": 1024,
         "spec-type": "ngram-simple,draft-dspark",
         "spec-draft-model": "/path/to/dspark-Inkling-2-Mini-Q8_0.gguf",
         "spec-draft-n-max": 2,
         "spec-draft-p-min": "0.6",
+        "tools": "read_file,file_glob_search,grep_search,get_datetime",
         "alias": "inkling-2-mini-rco-gsq-iq3-s"
       },
       "env": {

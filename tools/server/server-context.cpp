@@ -807,6 +807,15 @@ private:
             mparams.image_min_tokens = params_base.image_min_tokens;
             mparams.image_max_tokens = params_base.image_max_tokens;
             mparams.media_marker     = get_media_marker();
+            // A DFlash/DSpark draft takes an image's positions from the target's states of the one
+            // batch that decoded it (see the image chunks in update_slots), so an image must fit in
+            // one batch.
+            if (spec_block_draft(params_base) &&
+                    (mparams.image_max_tokens <= 0 || mparams.image_max_tokens > params_base.n_batch)) {
+                mparams.image_max_tokens = params_base.n_batch;
+                SRV_INF("image input with a block draft: at most %d tokens per image (the batch size)\n",
+                        mparams.image_max_tokens);
+            }
         }
 
         // optionally get the memory usage of mmproj
@@ -3179,6 +3188,7 @@ private:
                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && input_tokens[slot.prompt.n_tokens()] == LLAMA_TOKEN_NULL) {
                         // process the image
                         size_t n_tokens_out = 0;
+                        const llama_pos pos_media = slot.prompt.tokens.pos_next();
                         int32_t res = input_tokens.process_chunk(ctx_tgt, mctx, slot.prompt.n_tokens(), slot.prompt.tokens.pos_next(), slot.id, n_tokens_out);
                         if (res != 0) {
                             SLT_ERR(slot, "failed to process image, res = %d\n", res);
@@ -3187,7 +3197,34 @@ private:
                             continue;
                         }
 
-                        if (ctx_dft) {
+                        // A DFlash/DSpark draft keeps its positions consecutive: it takes the image's
+                        // positions from the target's states of the batch that just decoded it.
+                        if (ctx_dft && spec && spec_block_draft(params_base) && !mtmd_decode_use_mrope(mctx)) {
+                            const int32_t n_media = (int32_t) n_tokens_out;
+                            if (n_media > (int32_t) llama_n_batch(ctx_tgt)) {
+                                SLT_ERR(slot, "an image of %d tokens does not fit one batch of %d\n", n_media, (int) llama_n_batch(ctx_tgt));
+                                send_error(slot, "image too large for the draft model", ERROR_TYPE_SERVER);
+                                slot.release();
+                                continue;
+                            }
+                            llama_batch media = llama_batch_init(n_media, 0, 1);
+                            for (int32_t i = 0; i < n_media; ++i) {
+                                common_batch_add(media, 0, pos_media + i, { slot.id }, false);
+                            }
+                            const bool ok = common_speculative_process(spec.get(), media);
+                            llama_batch_free(media);
+                            if (!ok) {
+                                SLT_ERR(slot, "%s", "the draft model failed to take the image positions\n");
+                                send_error(slot, "failed to process image", ERROR_TYPE_SERVER);
+                                slot.release();
+                                continue;
+                            }
+                        }
+
+                        // A DFlash/DSpark draft reads the target's hidden states, not embeddings, so it
+                        // cannot take the image: it skips those positions (drafts after an image may be
+                        // accepted less; the target checks every drafted token, so output is unchanged).
+                        if (ctx_dft && !spec_block_draft(params_base)) {
                             // TODO: in the future, figure out how to infuse target embeddings to the images
                             //       for now, we skip this for simplicity
                             //       maybe we simply need to call `common_speculative_process()` on the mtmd batches in the `process_chunk` above?

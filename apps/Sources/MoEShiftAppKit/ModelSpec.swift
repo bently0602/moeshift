@@ -9,9 +9,10 @@ public struct ModelFile: Sendable {
     public var name: String { (remotePath as NSString).lastPathComponent }
 }
 
-/// A speculative draft model that the profile loads (`spec-draft-model`), pinned to the tested file.
-/// It lives in the model folder next to the prepared files.
-public struct DraftModel: Sendable {
+/// A file the profile loads besides the model, pinned to the tested version: a speculative draft model
+/// (`spec-draft-model`) or a vision encoder (`mmproj`). It lives in the model folder next to the
+/// prepared files.
+public struct PinnedFile: Sendable {
     public let repo: String
     public let revision: String
     public let file: ModelFile
@@ -39,7 +40,9 @@ public struct ModelSpec: Sendable {
     /// The Hugging Face revision downloaded: a commit for files pinned to the tested version.
     public var revision = "main"
     /// The draft model of a profile with draft-model speculative decoding, or nil.
-    public var draft: DraftModel? = nil
+    public var draft: PinnedFile? = nil
+    /// The vision encoder for image input, downloaded when the user turns image input on, or nil.
+    public var vision: PinnedFile? = nil
 
     public var downloadBytes: Int64 { files.reduce(0) { $0 + $1.size } }
     /// Approximate size of the stripped GGUF: everything but the experts.
@@ -107,7 +110,7 @@ public struct ModelSpec: Sendable {
         defaultReasoningEffort: "high",
         // Red Hat's DSpark draft (Apache 2.0) as a GGUF: guesses one or two tokens where the text does
         // not repeat; 0.57 GB.
-        draft: DraftModel(
+        draft: PinnedFile(
             repo: "Anbeeld/Qwen3.6-35B-A3B-DSpark-GGUF",
             revision: "c906bddc2f2177c7881fe1bdd0d8db77cb5cd1a7",
             file: ModelFile(remotePath: "Qwen3.6-35B-A3B-DSpark-Q4_K_M.gguf",
@@ -132,12 +135,19 @@ public struct ModelSpec: Sendable {
         tagline: "GSQ-RCO IQ3_S",
         defaultReasoningEffort: "medium",
         revision: "f0da1097633dd7c2f5733e4077cff861be122245",
-        // ISTA-DASLab's DSpark draft from the same repository (0.40 GB): guesses the next token where
-        // the text does not repeat.
-        draft: DraftModel(
+        // ISTA-DASLab's DSpark draft from the same repository (0.40 GB): guesses up to two tokens
+        // where the text does not repeat.
+        draft: PinnedFile(
             repo: "ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF",
             revision: "f0da1097633dd7c2f5733e4077cff861be122245",
             file: ModelFile(remotePath: "dspark-Inkling-2-Mini-Q8_0.gguf",
                             size: 404_128_576,
-                            sha256: "7cca0010feae71c25c8530b202e05fd9d1eae09f635ae4f5f31b9f20470e8c48")))
+                            sha256: "7cca0010feae71c25c8530b202e05fd9d1eae09f635ae4f5f31b9f20470e8c48")),
+        // The vision encoder from the same repository (0.64 GB, BF16), for image input.
+        vision: PinnedFile(
+            repo: "ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF",
+            revision: "f0da1097633dd7c2f5733e4077cff861be122245",
+            file: ModelFile(remotePath: "mmproj-Inkling-2-Mini-BF16.gguf",
+                            size: 641_806_176,
+                            sha256: "4f8608d079a581c585b502b456630d935066e2382c53aa4b2aef0a231505b4ba")))
 }

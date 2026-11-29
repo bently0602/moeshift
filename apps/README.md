@@ -36,6 +36,18 @@ until then the engine drafts from repeated text alone. See measurements for
 [Qwen3.6](../MACM5MAX36GB.md#dspark-drafting-for-qwen36-uncommitted) and
 [Inkling](../MACM5MAX36GB.md#dspark-drafting-for-inkling-uncommitted).
 
+The web chat has the engine's built-in tools: it can read and search files on this Mac and tell the
+date, and asks before each use. **Let the chat run commands and change files** (off by default) also
+lets it run shell commands and write or edit files, as you; anyone with the API key can then use
+them over the network. The tools are off without the web chat and while the model is shared on the
+network without the API key.
+
+MoEShift Inkling has an **Image input** checkbox, off by default. Turning it on downloads the model's
+vision encoder (0.64 GB, pinned revision) into the model folder in the background; from the next
+start the model reads pictures attached in the web chat or sent by a client, for about 1.2 GB more
+memory at most while the engine runs. Off, the engine is text only and loads nothing extra. See
+[measurements](../MACM5MAX36GB.md#image-input-for-inkling-uncommitted).
+
 ## Build
 
 Requires Apple Silicon, macOS 14 or later, the Apple Command Line Tools (`xcode-select --install`)
@@ -148,16 +160,18 @@ and the file cache.
 From a terminal, without a window:
 
 ```sh
-"build/apps/MoEShift A3B.app/Contents/MacOS/A3BApp" --selftest-engine [--port N] [--lan [--no-key]] [--no-web-chat] [--effort LEVEL] [--budgets LOW,MEDIUM,HIGH] [--context TOKENS] [--model-folder DIR] [--switch-port M]
+"build/apps/MoEShift A3B.app/Contents/MacOS/A3BApp" --selftest-engine [--port N] [--lan [--no-key] | --local] [--no-web-chat] [--write-tools] [--effort LEVEL] [--budgets LOW,MEDIUM,HIGH] [--context TOKENS] [--model-folder DIR] [--image-input] [--switch-port M]
 "build/apps/MoEShift A3B.app/Contents/MacOS/A3BApp" --selftest-prepare MODEL_DIR DOWNLOAD_DIR [GGUF]
 ```
 
-The first starts the engine with the saved settings (or the given port, network sharing, with or
-without the key, thinking effort, thinking limits (HIGH `-1` for no limit), context limit or model
+The first starts the engine with the saved settings (or the given port, network sharing on, with or
+without the key, or off, the chat's command and file tools, thinking effort, thinking limits (HIGH `-1` for no limit), context limit or model
 folder), waits until the model is loaded, sends one Anthropic Messages request to the
 Anthropic URL (with the key in `x-api-key` when one is required), checks that the web chat page
-answers at the base URL (or, with `--no-web-chat`, that nothing does) and stops it, or prints the
-error the window would show. When sharing, it checks that a request without a key on a network
+answers at the base URL (or, with `--no-web-chat`, that nothing does), checks that `/props` reports
+image support exactly when Image input is on and its encoder is in the model folder (`--image-input`
+turns it on; for an app with an encoder, a missing one starts downloading) and stops it, or prints
+the error the window would show. When sharing, it checks that a request without a key on a network
 address is refused only if the key is required. With `--switch-port` it first restarts the engine
 on port M, as the port field does, and checks that only M answers.
 The second runs the setup into the given folders and keeps the download. Neither changes the

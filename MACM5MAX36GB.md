@@ -5003,6 +5003,59 @@ Not tested: agent workloads, long contexts with the draft.
 Scripts and results: `/Volumes/Data/moeshift-scratch/ink-ds/` (`run/mkcfg.py`, `run/run.sh`,
 `refrun/`).
 
+## Image input for Inkling (uncommitted)
+
+Inkling 2 Mini reads images (its template has image parts; audio it refuses). ISTA-DASLab ships its
+vision encoder in the model's repository, `mmproj-Inkling-2-Mini-BF16.gguf` (641,806,176 bytes,
+revision `f0da109`): a 23-layer ViT with a CLS token and 2D RoPE, 20-pixel patches merged 2 × 2,
+so one token per 40 × 40 pixels, projected to the model's 2,304 dimensions. Images are padded to a
+multiple of 40 pixels, not resized, unless they exceed the token cap.
+
+**Change.** The encoder (`inkling2v`) is ported from llama.cpp (`ggml-org/llama.cpp` `b80ec40`,
+MIT): `tools/mtmd/models/inkling2v.cpp`, its preprocessing, loading and positions in `clip.cpp` and
+`mtmd-image.cpp`, the image token `<|content_image|>` in `mtmd.cpp`, and, as llama.cpp does, each
+image in its own user message block in Inkling's prompt (`common/chat.cpp`). Profiles may set
+`mmproj` and `image-max-tokens`; the Inkling profile caps images at 1,024 tokens. The server feeds a
+DFlash/DSpark draft the target's states at the image's positions instead of the image itself, which
+it cannot read (this crashed: non-causal attention over the image chunk, then a gap in the draft's
+positions), and caps an image at one prefill batch for it. Separately, the worker now answers a
+rejected request with a JSON error and its status (400 for an invalid request, as llama.cpp's
+server does) instead of a plain-text 500; an image sent with image input off gets 400, "image input
+is not enabled for this model".
+
+**Check against llama.cpp.** Same GGUF (the whole original, a one-off reference on `/Volumes/Data`),
+same encoder file, a 640 × 640 synthetic image (`llama-mtmd-debug`): the projected embeddings agree
+to about 3 decimals (sums −5.27 against −5.50 over 590k values), not bit for bit, because
+llama.cpp now builds the patch embedding with an f16 `im2col` where this tree uses f32. Greedy
+`llama-mtmd-cli` on `tools/mtmd/test-1.jpeg` (a 1969 newspaper front page): the same first 40
+tokens of thinking, then a near-tie (which date the masthead shows) where they diverge; both read
+the headline and subhead correctly.
+
+**Server**, the Inkling profile with its draft, greedy, one round each after the other app was
+stopped (a first round with it running ran at about half speed and is not used):
+
+| Request | Encoder off | Encoder on |
+|---|---:|---:|
+| Text, 400 tokens: generation | 45.0 tok/s | 46.7 tok/s, identical output |
+| Image, 640 × 488 (208 image tokens): image | — | 1.2 s for the 232-token prompt, 39.6 tok/s after, 101/137 drafted tokens accepted |
+| Peak worker footprint | 6.45 GB | 7.22 GB |
+
+| Image cap (2,400 × 1,800 photo) | Image tokens | Image encoded | Prompt | Peak worker footprint |
+|---|---:|---:|---:|---:|
+| 1,024 (profile) | about 975 | 1.9 s | 2.8 s | 7.61 GB (+1.2) |
+| 3,072 (one batch) | about 2,700 | 5.4 s | 6.3 s | 8.45 GB (+2.0) |
+
+Both caps read the headline. The app's **Image input** checkbox (off by default) downloads the encoder
+in the background and adds `mmproj` from the next start; its self-test checks that `/props` reports
+vision exactly when the setting is on and the encoder present (passed on, off, and with the encoder
+still downloading). Streaming works for text and images.
+
+Not tested: image quality against the reference PyTorch model, several images in one request,
+images with tool calls, long conversations with images. Flash Next, the Coder and Qwen3.6 were not
+rerun: their prepared files are no longer on this Mac. Their text paths do not reach the changed
+code except the worker's error replies.
+Scripts and results: `/Volumes/Data/moeshift-scratch/vision/`, `ink-tool/mediatest.cpp`.
+
 ## Not tested
 
 - Prompt lengths other than 313–6,060 and 12,121 tokens (see the P1 and P2

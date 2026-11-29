@@ -2271,6 +2271,59 @@ static json common_chat_extra_context() {
     return ctx;
 }
 
+// Inkling 2's template makes one message block per content part, but a media marker comes inside the
+// text of a message (ported from llama.cpp's inkling_split_media, MIT):
+//   <header><|content_text|>{media}text<|end_message|>
+//     --> <header>{media}<|end_message|><header><|content_text|>text<|end_message|>
+// mtmd then opens each media block with <|content_image|>. Prompts without media are unchanged.
+static std::string inkling2_split_media(const std::string & prompt) {
+    const std::string TEXT      = "<|content_text|>";
+    const std::string END       = "<|end_message|>";
+    const std::string MEDIA_BEG = "<__media_";
+    const std::string MEDIA_END = "__>";
+
+    std::string out;
+    size_t pos = 0;
+    while (true) {
+        const size_t media = prompt.find(MEDIA_BEG, pos);
+        if (media == std::string::npos) {
+            break;
+        }
+        // the text block that holds it: <header><|content_text|> ... <|end_message|>
+        const size_t text_pos   = prompt.rfind(TEXT, media);
+        const size_t end_pos    = prompt.find(END, media);
+        const size_t header_pos = text_pos == std::string::npos || text_pos < pos ? std::string::npos :
+                                  prompt.rfind("<|message_", text_pos);
+        if (header_pos == std::string::npos || header_pos < pos || end_pos == std::string::npos ||
+                prompt.find(END, text_pos) < media) {
+            out.append(prompt, pos, media + MEDIA_BEG.size() - pos);
+            pos = media + MEDIA_BEG.size();
+            continue;
+        }
+        const std::string header = prompt.substr(header_pos, text_pos - header_pos);
+        const size_t body = text_pos + TEXT.size();
+        out.append(prompt, pos, text_pos - pos); // up to and including the header
+
+        std::string rest = prompt.substr(body, end_pos - body);
+        for (bool first = true; !rest.empty(); first = false) {
+            const size_t beg      = rest.find(MEDIA_BEG);
+            const size_t mend     = beg == std::string::npos ? beg : rest.find(MEDIA_END, beg);
+            const bool   is_media = beg == 0 && mend != std::string::npos;
+            const size_t len      = is_media ? mend + MEDIA_END.size() : (mend == std::string::npos ? rest.size() : beg);
+            if (!first) {
+                out += END + header + (is_media ? "" : TEXT);
+            } else if (!is_media) {
+                out += TEXT;
+            }
+            out.append(rest, 0, len);
+            rest.erase(0, len);
+        }
+        pos = end_pos; // the block's own <|end_message|> closes the last piece
+    }
+    out.append(prompt, pos, std::string::npos);
+    return out;
+}
+
 static common_chat_params common_chat_params_init_inkling2(
         const common_chat_template & tmpl, autoparser::generation_params inputs) {
     const std::string header = "<|message_model|>";
@@ -2291,7 +2344,7 @@ static common_chat_params common_chat_params_init_inkling2(
     }
 
     common_chat_params data;
-    data.prompt = common_chat_template_direct_apply_impl(tmpl, inputs);
+    data.prompt = inkling2_split_media(common_chat_template_direct_apply_impl(tmpl, inputs));
     data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs);
     data.format = COMMON_CHAT_FORMAT_PEG_NATIVE;
     data.supports_thinking = true;

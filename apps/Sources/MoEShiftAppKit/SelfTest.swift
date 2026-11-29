@@ -2,9 +2,10 @@ import Foundation
 
 /// Headless checks of the app's non-UI paths, run from a built bundle:
 ///
-///   <App>.app/Contents/MacOS/<exe> --selftest-engine [--port N] [--lan] [--no-web-chat] [--model-folder DIR] [--switch-port M]
+///   <App>.app/Contents/MacOS/<exe> --selftest-engine [--port N] [--lan | --local] [--no-web-chat] [--write-tools] [--model-folder DIR] [--image-input] [--switch-port M]
 ///       starts the engine with the saved settings (and this port, shared on the network with the
-///       saved API key, or this model folder), waits until the model is loaded, stops it. With --switch-port, it first
+///       saved API key, or this model folder, or image input on), waits until the model is loaded,
+///       checks what /props reports for images, stops it. With --switch-port, it first
 ///       enters port M as the port field does, restarts the engine on it and checks that only M answers.
 ///   <App>.app/Contents/MacOS/<exe> --selftest-prepare MODEL_FOLDER DOWNLOAD_FOLDER [SOURCE_GGUF]
 ///       runs setup into those folders (downloading unless SOURCE_GGUF is given), keeping the download.
@@ -34,6 +35,8 @@ enum SelfTest {
             model.settings.port = port
         }
         if args.contains("--lan") { model.settings.shareOnNetwork = true }
+        if args.contains("--local") { model.settings.shareOnNetwork = false }
+        if args.contains("--write-tools") { model.settings.chatWriteTools = true }
         if args.contains("--no-key") { model.settings.requireAPIKey = false }
         if args.contains("--no-web-chat") { model.settings.webChat = false }
         if let i = args.firstIndex(of: "--effort"), i + 1 < args.count { model.settings.reasoningEffort = args[i + 1] }
@@ -61,12 +64,16 @@ enum SelfTest {
             model.settings.modelFolder = args[i + 1]
             model.refreshInstalled()
         }
+        // After the model folder: turning image input on fetches the encoder into it if missing.
+        if args.contains("--image-input") { model.settings.imageInput = true }
         defer { model.settings = model.saved }
         guard let installed = model.installed else {
             print("selftest: no prepared model in \(model.settings.modelFolder)")
             return 1
         }
         print("selftest: model \(installed.gguf.path)")
+        // decided before the start: an encoder still downloading is used from the next start
+        let expectVision = model.settings.imageInput && model.installed?.vision != nil
         var start = Date()
         model.startEngine()
         guard await ready(model.engine) else { return 1 }
@@ -101,6 +108,22 @@ enum SelfTest {
             let expected = model.settings.webChat ? 200 : 404
             print("selftest: \(url.absoluteString): HTTP \(status)\(html ? ", HTML" : ""), expected \(expected)\(model.settings.webChat ? ", HTML" : "")")
             guard status == expected, html == model.settings.webChat else {
+                model.engine.stopAndWait()
+                return 1
+            }
+        }
+        // Image input: the web chat offers attachments when /props reports vision, which it should
+        // exactly when the setting is on and the encoder is in the model folder (/props is served
+        // with the web chat).
+        if model.settings.webChat, let url = URL(string: model.localBaseURL + "/props") {
+            var request = URLRequest(url: url)
+            if let key = model.settings.engineAPIKey { request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
+            let reply = try? await URLSession.shared.data(for: request)
+            let props = reply.flatMap { try? JSONSerialization.jsonObject(with: $0.0) as? [String: Any] }
+            let vision = (props?["modalities"] as? [String: Any])?["vision"] as? Bool
+            let expected = expectVision
+            print("selftest: \(url.absoluteString): vision \(vision.map(String.init) ?? "missing"), expected \(expected)")
+            guard vision == expected else {
                 model.engine.stopAndWait()
                 return 1
             }

@@ -31,6 +31,15 @@ public struct AppSettings: Codable, Equatable {
     public var highBudget: Int?
     /// Whether the engine serves llama.cpp's web chat at its base URL, for chatting in a browser.
     public var webChat: Bool
+    /// Whether the engine loads the spec's vision encoder, so requests may include images. Off by
+    /// default: the encoder is downloaded when this is turned on and costs memory only while on.
+    public var imageInput: Bool = false
+    /// Whether the web chat's tools may also run shell commands and write or edit files (the profile
+    /// turns on only the read-only ones: read and search files, date and time). Off by default.
+    public var chatWriteTools: Bool = false
+
+    /// The built-in tools that change things, added to the profile's read-only ones.
+    public static let writeTools = ["exec_shell_command", "write_file", "edit_file", "apply_diff"]
 
     public static let defaultLowBudget = 1_024
     public static let defaultMediumBudget = 4_096
@@ -52,7 +61,9 @@ public struct AppSettings: Codable, Equatable {
             lowBudget: nil,
             mediumBudget: nil,
             highBudget: nil,
-            webChat: true)
+            webChat: true,
+            imageInput: false,
+            chatWriteTools: false)
     }
 
     /// The key the engine requires, or nil when it requires none.
@@ -61,7 +72,8 @@ public struct AppSettings: Codable, Equatable {
 
 extension AppSettings {
     /// Settings saved before requireAPIKey existed still load, with the key required; settings saved
-    /// before contextSize, the thinking budgets or webChat existed load with the defaults.
+    /// before contextSize, the thinking budgets, webChat, imageInput or chatWriteTools existed load with
+    /// the defaults.
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         modelFolder = try c.decode(String.self, forKey: .modelFolder)
@@ -77,6 +89,8 @@ extension AppSettings {
         mediumBudget = try c.decodeIfPresent(Int.self, forKey: .mediumBudget)
         highBudget = try c.decodeIfPresent(Int.self, forKey: .highBudget)
         webChat = try c.decodeIfPresent(Bool.self, forKey: .webChat) ?? true
+        imageInput = try c.decodeIfPresent(Bool.self, forKey: .imageInput) ?? false
+        chatWriteTools = try c.decodeIfPresent(Bool.self, forKey: .chatWriteTools) ?? false
     }
 }
 
@@ -167,6 +181,8 @@ struct InstalledModel: Equatable {
     let stripped: Bool
     /// The spec's draft model, once it is in the model folder (the download checks its SHA-256).
     var draft: URL? = nil
+    /// The spec's vision encoder, once it is in the model folder.
+    var vision: URL? = nil
 
     static func find(spec: ModelSpec, in folder: String) -> InstalledModel? {
         let base = URL(fileURLWithPath: folder)
@@ -174,22 +190,26 @@ struct InstalledModel: Equatable {
         let fm = FileManager.default
         guard fm.fileExists(atPath: experts.appendingPathComponent("manifest.json").path) else { return nil }
         let draft = draftURL(spec: spec, in: base)
+        let vision = fileURL(spec.vision, in: base)
         let stripped = base.appendingPathComponent(spec.strippedName)
         if fm.fileExists(atPath: stripped.path) {
-            return InstalledModel(gguf: stripped, experts: experts, stripped: true, draft: draft)
+            return InstalledModel(gguf: stripped, experts: experts, stripped: true, draft: draft, vision: vision)
         }
         let shards = spec.files.map { base.appendingPathComponent($0.name) }
         let complete = zip(shards, spec.files).allSatisfy { url, file in
             ((try? fm.attributesOfItem(atPath: url.path))?[.size] as? Int64) == file.size
         }
-        return complete ? InstalledModel(gguf: shards[0], experts: experts, stripped: false, draft: draft) : nil
+        return complete ? InstalledModel(gguf: shards[0], experts: experts, stripped: false, draft: draft, vision: vision) : nil
     }
 
-    static func draftURL(spec: ModelSpec, in folder: URL) -> URL? {
-        guard let draft = spec.draft else { return nil }
-        let url = folder.appendingPathComponent(draft.file.name)
+    static func draftURL(spec: ModelSpec, in folder: URL) -> URL? { fileURL(spec.draft, in: folder) }
+
+    /// A pinned file in the model folder at its exact size (the download checks its SHA-256).
+    static func fileURL(_ pinned: PinnedFile?, in folder: URL) -> URL? {
+        guard let pinned else { return nil }
+        let url = folder.appendingPathComponent(pinned.file.name)
         let size = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? Int64
-        return size == draft.file.size ? url : nil
+        return size == pinned.file.size ? url : nil
     }
 }
 
@@ -255,6 +275,18 @@ enum ConfigWriter {
                 withoutDraft(args: &args, env: &env)
                 profile["env"] = env
             }
+        }
+        // Image input: only with the setting on and the encoder downloaded; text-only otherwise.
+        if settings.imageInput, spec.vision != nil, let vision = model.vision {
+            args["mmproj"] = vision.path
+        }
+        // The web chat's tools: none without the web chat or when anyone on the network could call
+        // them (the engine enforces this too); the shell and file-changing ones only when allowed.
+        if !settings.webChat || (settings.shareOnNetwork && !settings.requireAPIKey) {
+            args["tools"] = nil
+        } else if settings.chatWriteTools {
+            let readOnly = (args["tools"] as? String ?? "").split(separator: ",").map(String.init)
+            args["tools"] = (readOnly + AppSettings.writeTools).joined(separator: ",")
         }
         args["reasoning-effort"] = settings.reasoningEffort ?? spec.defaultReasoningEffort
         if let size = settings.contextSize { args["ctx-size"] = size }

@@ -4,6 +4,7 @@
 #include <cpp-httplib/httplib.h>
 #include <cerrno>
 #include <cstring>
+#include <strings.h>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -115,7 +116,8 @@ struct les_worker {
                 }
             } else {
                 args.push_back("--" + item.key());
-                args.push_back(item.key() == "model" || item.key() == "moe-experts" || item.key() == "spec-draft-model"
+                args.push_back(item.key() == "model" || item.key() == "moe-experts" || item.key() == "spec-draft-model" ||
+                                       item.key() == "mmproj"
                         ? resolve_path(base, item.value()) : scalar(item.value()));
             }
         }
@@ -251,6 +253,7 @@ void validate_config(const json & config, const std::filesystem::path & base, st
         resolve_path(base, args.at("model"));
         resolve_path(base, args.at("moe-experts"));
         if (args.contains("spec-draft-model")) resolve_path(base, args.at("spec-draft-model"));
+        if (args.contains("mmproj")) resolve_path(base, args.at("mmproj"));
         require(args.at("alias").is_string(), "alias must be a string");
         const auto alias = scalar(args.at("alias"));
         require(alias == entry.key(), "alias must match its models key: " + entry.key());
@@ -286,6 +289,39 @@ void validate_config(const json & config, const std::filesystem::path & base, st
 #endif
 } // namespace
 
+bool les_tools_request_allowed(const std::map<std::string, std::string> & headers, bool same_host) {
+    const auto header = [&](const char * name) -> std::string {
+        for (const auto & [key, value] : headers) {
+            if (strcasecmp(key.c_str(), name) == 0) {
+                return value;
+            }
+        }
+        return "";
+    };
+    const std::string origin = header("Origin");
+    if (origin.empty()) {
+        return true;
+    }
+    const std::string scheme = "http://";
+    if (origin.rfind(scheme, 0) != 0) {
+        return false;
+    }
+    if (same_host && origin != scheme + header("Host")) {
+        return false;
+    }
+    std::string name = origin.substr(scheme.size());
+    if (!name.empty() && name[0] == '[') {
+        return name.find(']') != std::string::npos; // an IPv6 address
+    }
+    name = name.substr(0, name.rfind(':'));
+    const std::string local = ".local";
+    if (name == "localhost" ||
+            (name.size() > local.size() && name.compare(name.size() - local.size(), local.size(), local) == 0)) {
+        return true;
+    }
+    return !name.empty() && name.find_first_not_of("0123456789.") == std::string::npos; // an IPv4 address
+}
+
 int run_les_router(const char * config_path, const volatile std::sig_atomic_t & stop_requested, int argc, char ** argv) {
 #ifdef _WIN32
     (void) config_path;
@@ -318,6 +354,16 @@ int run_les_router(const char * config_path, const volatile std::sig_atomic_t & 
             }
         } else {
             validate_config(config, base, binary, params, aliases);
+        }
+        // The built-in tools are for the web chat: off without it, and on a network address without
+        // an API key, where anyone could call them.
+        {
+            const bool loopback = params.hostname == "127.0.0.1" || params.hostname == "::1" || params.hostname == "localhost";
+            if (!params.ui || (!loopback && params.api_keys.empty())) {
+                for (auto & entry : config.at("models").items()) {
+                    entry.value().at("args").erase("tools");
+                }
+            }
         }
         const auto & models = config.at("models");
         validating_file = false;
@@ -360,7 +406,7 @@ int run_les_router(const char * config_path, const volatile std::sig_atomic_t & 
         };
         // The web chat (llama.cpp's UI, served at /) reads the worker's settings and slots. These
         // reads do not wait for a running request; only the first one, with no worker yet, loads it.
-        const auto worker_get = [&](const server_http_req & req) -> server_http_res_ptr {
+        const auto worker_call = [&](const server_http_req & req, const char * method) -> server_http_res_ptr {
             const auto cancelled = [&req, &stop_requested] { return stop_requested || req.should_stop(); };
             const auto path = req.query_string.empty() ? req.path : req.path + "?" + req.query_string;
             std::shared_ptr<void> lease;
@@ -380,14 +426,26 @@ int run_les_router(const char * config_path, const volatile std::sig_atomic_t & 
                 }
                 port = worker.port;
             }
-            auto proxy = std::make_unique<server_http_proxy>("GET", "http", "127.0.0.1", port, path,
-                    req.headers, "", req.files, cancelled, 600, 600);
+            auto proxy = std::make_unique<server_http_proxy>(method, "http", "127.0.0.1", port, path,
+                    req.headers, std::string(method) == "POST" ? req.body : "", req.files, cancelled, 600, 600);
             proxy->next = [next = std::move(proxy->next), lease](std::string & output) { return next(output); };
             return proxy;
+        };
+        const auto worker_get = [&](const server_http_req & req) { return worker_call(req, "GET"); };
+        // The web chat's built-in tools (GET lists them, POST runs one), from its own page only.
+        const auto tools = [&](const char * method) {
+            return [&, method](const server_http_req & req) -> server_http_res_ptr {
+                if (!les_tools_request_allowed(req.headers, true)) {
+                    return error(403, "Tools can only be called from this server's web chat");
+                }
+                return worker_call(req, method);
+            };
         };
         if (params.ui) {
             http.get("/props", worker_get);
             http.get("/slots", worker_get);
+            http.get("/tools", tools("GET"));
+            http.post("/tools", tools("POST"));
         }
         const auto infer = [&](const server_http_req & req) -> server_http_res_ptr {
             auto body = json::parse(req.body, nullptr, false);

@@ -933,6 +933,50 @@ bool mtmd_image_preprocessor_dyn_size::preprocess(const clip_image_u8 & img, cli
 // mtmd_image_preprocessor_longest_edge
 //
 
+//
+// mtmd_image_preprocessor_inkling2v (ported from llama.cpp, MIT)
+//
+
+bool mtmd_image_preprocessor_inkling2v::preprocess(const clip_image_u8 & input, clip_image_f32_batch & output) {
+    const int align = hparams.patch_size * hparams.n_merge;
+    clip_image_size size{input.nx, input.ny};
+    clip_image_u8 resized;
+    const bool too_large = hparams.image_max_pixels > 0 &&
+        int64_t(CLIP_ALIGN(size.width, align)) * CLIP_ALIGN(size.height, align) > hparams.image_max_pixels;
+    if (too_large) {
+        // the reference does not resize; this only bounds the number of image tokens
+        size = img_tool::calc_size_preserved_ratio(size, align, 0, hparams.image_max_pixels);
+        img_tool::resize(input, resized, size, hparams.image_resize_algo, PAD_NONE);
+    }
+    const clip_image_u8 & img = too_large ? resized : input;
+    const int width  = CLIP_ALIGN(size.width,  align);
+    const int height = CLIP_ALIGN(size.height, align);
+
+    // match the reference's fused rescale and normalization, including its padding (-1 before normalizing)
+    float mean[3], std[3];
+    for (int c = 0; c < 3; ++c) {
+        mean[c] = hparams.image_mean[c] * 255.0f;
+        std[c]  = hparams.image_std[c]  * 255.0f;
+    }
+    clip_image_f32_ptr res(clip_image_f32_init());
+    res->nx = width;
+    res->ny = height;
+    res->buf.resize(size_t(width) * height * 3);
+    for (size_t i = 0; i < res->buf.size(); ++i) {
+        res->buf[i] = (-1.0f - mean[i % 3]) / std[i % 3];
+    }
+    for (int y = 0; y < size.height; ++y) {
+        for (int x = 0; x < size.width; ++x) {
+            for (int c = 0; c < 3; ++c) {
+                const size_t i = (size_t(y) * size.width + x) * 3 + c;
+                res->buf[(size_t(y) * width + x) * 3 + c] = (float(img.buf[i]) - mean[c]) / std[c];
+            }
+        }
+    }
+    output.entries.push_back(std::move(res));
+    return true;
+}
+
 bool mtmd_image_preprocessor_longest_edge::preprocess(const clip_image_u8 & img, clip_image_f32_batch & output) {
     GGML_ASSERT(hparams.image_longest_edge > 0);
     clip_image_u8 resized_image;
