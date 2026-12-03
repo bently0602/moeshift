@@ -853,6 +853,14 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     // scratch buffer for concatenated target features [n_tokens, n_embd_enc]
     std::vector<float> features_buf;
 
+    // LLAMA_SPEC_ADAPT_MIN=<rate> (worker environment; unset or 0 = off): draft more than one token only
+    // while the running share of this drafter's drafts whose first token the target accepts is at least
+    // <rate>. A longer draft (a longer block for the draft, a wider check for the target) pays off only
+    // on predictable text (code, files), where the first token is accepted more often too.
+    float adapt_min = 0.0f;
+    std::vector<float>   accept_rate; // per sequence, moving average over about 32 drafts
+    std::vector<int32_t> n_last;      // per sequence, tokens of this drafter's last draft (0 = none)
+
     // LLAMA_SPEC_PROF=1 (worker environment): per-step timings of the draft in us, printed every 256
     // process() calls. Timing synchronizes the draft context after each step, so it slows drafting.
     struct prof_t {
@@ -908,8 +916,15 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             ctx_pos.assign((size_t) n_seq * ctx_rows, -1);
         }
 
+        if (const char * e = std::getenv("LLAMA_SPEC_ADAPT_MIN"); e && *e) {
+            adapt_min = std::max(0.0f, std::min(1.0f, (float) std::atof(e)));
+        }
+        accept_rate.assign(n_seq, 1.0f);
+        n_last.assign(n_seq, 0);
+
         LOG_INF("%s: adding speculative implementation '%s'\n", __func__, common_speculative_type_to_str(type).c_str());
-        LOG_INF("%s: - n_max=%d, n_min=%d, p_min=%.2f\n", __func__, this->params.n_max, this->params.n_min, this->params.p_min);
+        LOG_INF("%s: - n_max=%d, n_min=%d, p_min=%.2f, adapt_min=%.2f\n", __func__, this->params.n_max, this->params.n_min,
+                this->params.p_min, adapt_min);
         LOG_INF("%s: - block_size=%d, mask_token_id=%d, n_extract=%u\n", __func__, block_size, mask_token_id, target_layer_ids_n);
         LOG_INF("%s: - raw_features=%d, sample_from_anchor=%d, has_markov_context=%d\n", __func__,
                 raw_features, sample_from_anchor, has_markov_context);
@@ -1198,7 +1213,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
             common_sampler_reset(smpls[seq_id].get());
 
-            const int32_t n_draft = params.n_max;
+            // a shorter draft also decodes a shorter block: the draft's extra positions (each a full
+            // vocabulary row) cost about as much as the wider check they would save
+            const int32_t n_draft = adapt_min > 0.0f && params.n_max > 1 && accept_rate[seq_id] < adapt_min ? 1 : params.n_max;
 
             const int32_t n_block_tokens = n_draft + (is_dspark && sample_from_anchor ? 0 : 1);
             i_block_beg[seq_id] = batch.n_tokens;
@@ -1303,11 +1320,22 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     result.push_back(id);
                 }
             }
+
+            n_last[seq_id] = (int32_t) result.size();
         }
     }
 
-    void accept(llama_seq_id /*seq_id*/, uint16_t /*n_accepted*/, bool /*is_other*/) override {
-        // noop
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
+        if (is_other || seq_id < 0 || (size_t) seq_id >= n_last.size()) {
+            if (seq_id >= 0 && (size_t) seq_id < n_last.size()) {
+                n_last[seq_id] = 0; // the draft came from another drafter
+            }
+            return;
+        }
+        if (n_last[seq_id] > 0) {
+            accept_rate[seq_id] += ((n_accepted > 0 ? 1.0f : 0.0f) - accept_rate[seq_id]) / 32.0f;
+            n_last[seq_id] = 0;
+        }
     }
 
     bool need_embd() const override {

@@ -9,9 +9,10 @@
 
 #include "server-common.h"
 
+#include <fstream>
+#include <iterator>
 #include <random>
 #include <sstream>
-#include <fstream>
 
 json format_error_response(const std::string & message, const enum error_type type) {
     std::string type_str;
@@ -336,6 +337,16 @@ std::string server_tokens::str() const {
     return oss.str();
 }
 
+size_t server_tokens::chunk_start(size_t idx) const {
+    GGML_ASSERT(idx < tokens.size());
+    if (!has_mtmd || tokens[idx] != LLAMA_TOKEN_NULL) {
+        return idx;
+    }
+    const auto it = map_idx_to_media.upper_bound(idx);
+    GGML_ASSERT(it != map_idx_to_media.begin());
+    return std::prev(it)->first;
+}
+
 const mtmd::input_chunk_ptr & server_tokens::find_chunk(size_t idx) const {
     auto it = map_idx_to_media.find(idx);
     if (it != map_idx_to_media.end()) {
@@ -417,33 +428,12 @@ void server_tokens::set_token(llama_pos pos, llama_token id) {
 
 void server_tokens::keep_first(size_t n) {
     GGML_ASSERT(n <= tokens.size());
-    if (has_mtmd) {
-        if (n == tokens.size()) {
-            return; // nothing to do
+    if (has_mtmd && n < tokens.size()) {
+        // A trim can start at a text token or the first token of a media chunk.
+        if (chunk_start(n) != n) {
+            throw std::runtime_error("Cannot keep a partial media chunk");
         }
-        // we throw an error if we try to remove a token in the middle of an image
-        // for ex. with input of 5 text tokens and 2 images:
-        //    [0] [1] [2] [3] [4] [img0] [img0] [img0] [img1] [img1]
-        // n  1   2   3   4   5   6      7      8      9      10
-        // allowed to resize      ^                    ^
-        // disallowed to resize          ^      ^             ^
-        if (n > 0) {
-            // make sure we never remove tokens in the middle of an image
-            // note that the case where we keep a full image at the end is allowed:
-            //   tokens[n - 1] == LLAMA_TOKEN_NULL && tokens[n] != LLAMA_TOKEN_NULL
-            if (tokens[n - 1] == LLAMA_TOKEN_NULL && tokens[n] == LLAMA_TOKEN_NULL) {
-                find_chunk(n - 1); // will throw an error if the token is not begin-of-chunk
-            }
-        }
-        // remove all image chunks that are not used anymore
-        for (auto it = map_idx_to_media.begin(); it != map_idx_to_media.end(); ) {
-            size_t idx = it->first;
-            if (idx >= n) {
-                it = map_idx_to_media.erase(it);
-            } else {
-                ++it;
-            }
-        }
+        map_idx_to_media.erase(map_idx_to_media.lower_bound(n), map_idx_to_media.end());
     }
     tokens.resize(n);
 }

@@ -26,6 +26,7 @@ import { mcpStore } from '$lib/stores/mcp.svelte';
 import { modelsStore } from '$lib/stores/models.svelte';
 import { toolsStore } from '$lib/stores/tools.svelte';
 import { permissionsStore } from '$lib/stores/permissions.svelte';
+import { serverStore } from '$lib/stores/server.svelte';
 import { ToolSource, ToolPermissionDecision } from '$lib/enums';
 import { SvelteMap } from 'svelte/reactivity';
 import { ToolsService } from '$lib/services/tools.service';
@@ -51,7 +52,8 @@ import type {
 	AgenticConfig,
 	SettingsConfigType,
 	McpServerOverride,
-	MCPToolCall
+	ToolEntry,
+	OpenAIToolDefinition
 } from '$lib/types';
 import type {
 	AgenticMessage,
@@ -301,12 +303,26 @@ class AgenticStore {
 
 	private async requestPermission(
 		conversationId: string,
-		toolName: string,
-		serverLabel: string,
+		tool: ToolEntry,
+		tools: ReadonlyMap<string, ToolEntry>,
+		mcp: typeof mcpStore | undefined,
 		signal?: AbortSignal
 	): Promise<ToolPermissionDecision> {
-		const permissionKey = toolsStore.getPermissionKey(toolName);
-		if (permissionKey && permissionsStore.hasTool(permissionKey)) {
+		const toolName = tool.definition.function.name;
+		const serverLabel = toolsStore.getToolServerLabel(tool);
+		if (serverStore.chatToolMode === 'automatic' && toolsStore.isAppManagedEntry(tool, mcp)) {
+			// Check again after an engine restart or a change made from the native app.
+			await serverStore.fetch();
+			if (
+				!serverStore.error &&
+				serverStore.chatToolMode === 'automatic' &&
+				toolsStore.isAppManagedEntry(tool, mcp)
+			) {
+				return ToolPermissionDecision.ONCE;
+			}
+		}
+		const permissionKey = toolsStore.getPermissionKey(tool);
+		if (permissionsStore.hasTool(permissionKey)) {
 			return ToolPermissionDecision.ONCE;
 		}
 
@@ -321,17 +337,12 @@ class AgenticStore {
 
 			this._permissionResolvers.set(conversationId, (decision) => {
 				this._pendingPermissions.set(conversationId, null);
-				if (decision === ToolPermissionDecision.ALWAYS && permissionKey) {
+				if (decision === ToolPermissionDecision.ALWAYS) {
 					permissionsStore.allowTool(permissionKey);
 				} else if (decision === ToolPermissionDecision.ALWAYS_SERVER) {
-					const serverToolKeys = toolsStore.allTools
-						.filter((t) =>
-							t.serverName
-								? t.serverName === serverLabel
-								: toolsStore.getToolServerLabel(t.definition.function.name) === serverLabel
-						)
-						.map((t) => toolsStore.getPermissionKey(t.definition.function.name)!)
-						.filter((k): k is string => k !== null);
+					const serverToolKeys = [...tools.values()]
+						.filter((entry) => entry.source === tool.source && entry.serverId === tool.serverId)
+						.map((entry) => toolsStore.getPermissionKey(entry));
 					permissionsStore.allowTools(serverToolKeys);
 				}
 				resolve(decision);
@@ -392,6 +403,10 @@ class AgenticStore {
 		this._continueResolvers.delete(conversationId);
 		this._steeringMessages.delete(conversationId);
 
+		if (!serverStore.props || serverStore.chatToolMode) {
+			await serverStore.fetch();
+		}
+
 		// Ensure built-in tools are fetched before checking if agentic is enabled
 		if (toolsStore.builtinTools.length === 0 && !toolsStore.loading) {
 			await toolsStore.fetchBuiltinTools();
@@ -400,60 +415,54 @@ class AgenticStore {
 		const agenticConfig = this.getConfig(config(), perChatOverrides);
 		if (!agenticConfig.enabled) return { handled: false };
 
-		const hasMcpServers = mcpStore.hasEnabledServers(perChatOverrides);
-		if (hasMcpServers) {
-			const initialized = await mcpStore.ensureInitialized(perChatOverrides);
-
-			if (!initialized) {
-				console.log('[AgenticStore] MCP not initialized');
-			}
-		}
-
-		const tools = toolsStore.getEnabledToolsForLLM();
-		if (tools.length === 0) {
-			return { handled: false };
-		}
-
-		console.log(`[AgenticStore] Starting agentic flow with ${tools.length} tools`);
-
-		const normalizedMessages: ApiChatMessageData[] = (
-			await Promise.all(
-				messages.map((msg) => {
-					if ('id' in msg && 'convId' in msg && 'timestamp' in msg)
-						return ChatService.convertDbMessageToApiChatMessageData(
-							msg as DatabaseMessage & { extra?: DatabaseMessageExtra[] }
-						);
-					return msg as ApiChatMessageData;
-				})
-			)
-		).filter((msg: { role: ChatRole; content: string | ApiChatMessageContentPart[] }) => {
-			if (msg.role === MessageRole.SYSTEM) {
-				const content = typeof msg.content === 'string' ? msg.content : '';
-				return content.trim().length > 0;
-			}
-			return true;
-		});
-
-		this.updateSession(conversationId, {
-			isRunning: true,
-			currentTurn: 0,
-			totalToolCalls: 0,
-			lastError: null
-		});
-
-		if (hasMcpServers) mcpStore.acquireConnection();
-
+		const mcpSession = await mcpStore.openChatSession(conversationId, perChatOverrides, signal);
 		try {
-			await this.executeAgenticLoop({
+			if (signal?.aborted) return { handled: true };
+			const toolEntries = toolsStore.getEnabledToolEntriesForLLM(mcpSession?.store);
+			if (toolEntries.size === 0) return { handled: false };
+			const tools = [...toolEntries.values()].map(({ definition }) => definition);
+			console.log(`[AgenticStore] Starting agentic flow with ${tools.length} tools`);
+
+			const normalizedMessages: ApiChatMessageData[] = (
+				await Promise.all(
+					messages.map((msg) => {
+						if ('id' in msg && 'convId' in msg && 'timestamp' in msg)
+							return ChatService.convertDbMessageToApiChatMessageData(
+								msg as DatabaseMessage & { extra?: DatabaseMessageExtra[] }
+							);
+						return msg as ApiChatMessageData;
+					})
+				)
+			).filter((msg: { role: ChatRole; content: string | ApiChatMessageContentPart[] }) => {
+				if (msg.role === MessageRole.SYSTEM) {
+					const content = typeof msg.content === 'string' ? msg.content : '';
+					return content.trim().length > 0;
+				}
+				return true;
+			});
+
+			this.updateSession(conversationId, {
+				isRunning: true,
+				currentTurn: 0,
+				totalToolCalls: 0,
+				lastError: null
+			});
+
+			const completedMessages = await this.executeAgenticLoop({
 				conversationId,
 				messages: normalizedMessages,
 				options,
 				tools,
+				toolEntries,
+				mcp: mcpSession?.store,
 				agenticConfig,
 				callbacks,
 				signal
 			});
-			return { handled: true };
+			return {
+				handled: true,
+				completed: completedMessages && { messages: completedMessages, tools }
+			};
 		} catch (error) {
 			const normalizedError = error instanceof Error ? error : new Error(String(error));
 			this.updateSession(conversationId, { lastError: normalizedError });
@@ -461,14 +470,7 @@ class AgenticStore {
 			return { handled: true, error: normalizedError };
 		} finally {
 			this.updateSession(conversationId, { isRunning: false });
-
-			if (hasMcpServers) {
-				await mcpStore
-					.releaseConnection()
-					.catch((err: unknown) =>
-						console.warn('[AgenticStore] Failed to release MCP connection:', err)
-					);
-			}
+			mcpSession?.release();
 		}
 	}
 
@@ -476,12 +478,24 @@ class AgenticStore {
 		conversationId: string;
 		messages: ApiChatMessageData[];
 		options: AgenticFlowOptions;
-		tools: ReturnType<typeof mcpStore.getToolDefinitionsForLLM>;
+		tools: OpenAIToolDefinition[];
+		toolEntries: ReadonlyMap<string, ToolEntry>;
+		mcp?: typeof mcpStore;
 		agenticConfig: AgenticConfig;
 		callbacks: AgenticFlowCallbacks;
 		signal?: AbortSignal;
-	}): Promise<void> {
-		const { conversationId, messages, options, tools, agenticConfig, callbacks, signal } = params;
+	}): Promise<ApiChatMessageData[] | undefined> {
+		const {
+			conversationId,
+			messages,
+			options,
+			tools,
+			toolEntries,
+			mcp,
+			agenticConfig,
+			callbacks,
+			signal
+		} = params;
 		const {
 			onChunk,
 			onReasoningChunk,
@@ -682,7 +696,12 @@ class AgenticStore {
 
 				onFlowComplete?.(finalTimings);
 
-				return;
+				sessionMessages.push({
+					role: MessageRole.ASSISTANT,
+					content: turnContent,
+					reasoning_content: turnReasoningContent || undefined
+				});
+				return sessionMessages as ApiChatMessageData[];
 			}
 
 			// Normalize and save assistant turn with tool calls
@@ -747,15 +766,12 @@ class AgenticStore {
 				}
 
 				const toolName = toolCall.function.name;
-				const serverLabel = toolsStore.getToolServerLabel(toolName);
+				const tool = toolEntries.get(toolName);
 
 				// Ask for permission before executing the tool
-				const permission = await this.requestPermission(
-					conversationId,
-					toolName,
-					serverLabel,
-					signal
-				);
+				const permission = tool
+					? await this.requestPermission(conversationId, tool, toolEntries, mcp, signal)
+					: undefined;
 
 				// Yield to allow Svelte to flush the UI update (hide permission dialog)
 				await new Promise((r) => setTimeout(r, 0));
@@ -766,7 +782,6 @@ class AgenticStore {
 				}
 
 				const toolStartTime = performance.now();
-				const toolSource = toolsStore.getToolSource(toolName);
 
 				let result: string;
 				let toolSuccess = true;
@@ -776,21 +791,18 @@ class AgenticStore {
 					toolSuccess = false;
 				} else {
 					try {
-						if (toolSource === ToolSource.BUILTIN) {
+						if (tool?.source === ToolSource.BUILTIN) {
 							const args = this.parseToolArguments(toolCall.function.arguments);
 							const executionResult = await ToolsService.executeTool(toolName, args, signal);
 
 							result = executionResult.content;
 
 							if (executionResult.isError) toolSuccess = false;
-						} else {
-							const mcpCall: MCPToolCall = {
-								id: toolCall.id,
-								function: { name: toolName, arguments: toolCall.function.arguments }
-							};
-							const executionResult = await mcpStore.executeTool(mcpCall, signal);
-
+						} else if (tool?.serverId && mcp) {
+							const executionResult = await mcp.executeTool(tool.serverId, toolCall, signal);
 							result = executionResult.content;
+						} else {
+							throw new Error(`Unknown tool: ${toolName}`);
 						}
 					} catch (error) {
 						if (isAbortError(error)) {

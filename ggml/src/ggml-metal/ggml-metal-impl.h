@@ -26,15 +26,21 @@ struct ggml_metal_kargs_inkling_clip {
     int scale_rows; // the scale repeats every scale_rows rows (one token's rows when broadcast over tokens)
 };
 
-// one-token Inkling short convolution (ggml_metal_op_inkling_conv): byte strides of the past inputs
-// (n_conv - 1 = 3 per channel), the new input, the weights and the residual; outputs contiguous
+// Inkling short convolution of 1-4 tokens (ggml_metal_op_inkling_conv): byte strides of the past inputs
+// (n_conv - 1 = 3 per channel), the new inputs (per token and channel), the weights and the residual;
+// outputs contiguous; n_planes of the cache's rollback planes are written (plane k: the inputs before
+// the last k tokens)
 struct ggml_metal_kargs_inkling_conv {
     int32_t  n_channels;
+    int32_t  n_tokens;
+    int32_t  n_planes;
     uint64_t past_nb0;
     uint64_t past_nb1;
+    uint64_t cur_nb0;
     uint64_t cur_nb1;
     uint64_t w_nb1;
     uint64_t res_nb0;
+    uint64_t res_nb1;
     float    scale;
     float    bias;
 };

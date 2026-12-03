@@ -274,6 +274,35 @@ class RouterTest(unittest.TestCase):
             self.assertEqual(result.returncode, 1)
             self.assertIn(b"Unsupported worker option", result.stderr)
 
+    def test_chat_tool_modes(self):
+        self.stop()
+        for mode, host, extra, active in (
+            ("all", "127.0.0.1", {}, True),
+            ("automatic", "127.0.0.1", {}, True),
+            ("automatic", "0.0.0.0", {"no-api-key": True}, False),
+            ("automatic", "127.0.0.1", {"web-chat": False}, False),
+        ):
+            with self.subTest(mode=mode, host=host, extra=extra):
+                self.path.write_text(json.dumps(dict(self.config, host=host, **{"chat-tools": mode}, **extra)))
+                self.proc = subprocess.Popen([BINARY, "--config", str(self.path)],
+                                             env=dict(os.environ, MOESHIFT_ROUTER_TEST_LOG=str(self.events)),
+                                             stdout=self.log, stderr=self.log)
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    try:
+                        if self.request("GET", "/health")[0] == 200:
+                            break
+                    except OSError:
+                        time.sleep(0.05)
+                args = self.infer("a")["args"]
+                if active:
+                    self.assertEqual(args["--tools"], "all")
+                    self.assertEqual(json.loads(args["--ui-config"]), {"moeshiftToolMode": mode})
+                else:
+                    self.assertNotIn("--tools", args)
+                    self.assertNotIn("--ui-config", args)
+                self.stop()
+
     def test_cli_overrides(self):
         self.stop()
         self.proc = subprocess.Popen(

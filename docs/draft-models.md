@@ -104,10 +104,10 @@ Inferred from the files:
 | Qwen3.6-35B-A3B | `williamliao/Qwen3.6-35B-A3B-DSPARK-GGUF`, a quantized copy of a draft trained against an NVFP4 build of the target | DSpark: 6 layers, 8 target layers | Probably, untested. It has no `d2t` or output tensors. |
 | Qwen3.6-35B-A3B | `z-lab/Qwen3.6-35B-A3B-DFlash`; GGUF: `magnitudedev/...-DFlash-GGUF` | DFlash: 6 layers, block 16 | Probably. Superseded by DSpark. |
 | Qwen3.6-35B-A3B | `incoai/Qwen3.6-35B-A3B-DFlash2`; GGUF: `aminya/...-DFlash2-GGUF` | DFlash2 | No. |
-| Qwen 3.8 Flash Next | `shadowpa0327/Qwen3.8-Flash-Next-DSpark` (safetensors only; trained against `nvidia/Qwen3.8-Flash-Next-NVFP4`; few downloads) | DSpark: 5 layers, block 7, target layers [1, 12, 23, 34, 45], Markov and confidence heads | **Not yet.** It needs a GGUF converter, which the fork lacks. Quality is unknown. |
+| Qwen 3.8 Flash Next | `shadowpa0327/Qwen3.8-Flash-Next-DSpark` (safetensors only; trained against `nvidia/Qwen3.8-Flash-Next-NVFP4`; few downloads) | DSpark: 5 layers, block 7, target layers [1, 12, 23, 34, 45], Markov and confidence heads | **Tried, not adopted.** On the Coder, with a scratch converter and the hyper-connection branches averaged: 85% accepted, but no faster than n-gram drafting and 2 GB more memory ([details](../MACM5MAX36GB.md#dspark-drafting-for-flash-next-coder-tried-not-adopted)). |
 | Qwen 3.8 Flash Next | `incoai/Qwen3.8-Flash-Next-DFlash2` (and its GGUF repos) | DFlash2: 5 layers, block 8, target layers [6, 16, 26, 36, 46] | No. |
 | Qwen 3.8 Flash Next | Several MTP drafter GGUFs | MTP | No. The fork removed MTP execution in 647d8a9. |
-| Flash Next Coder | None made for it | — | A Flash Next draft could be tried, probably with lower acceptance. |
+| Flash Next Coder | None made for it | — | The Flash Next DSpark draft was tried on it (above). |
 | Inkling 2 Mini | `dspark-Inkling-2-Mini-Q8_0.gguf` (404 MB) and BF16 in `ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF`; `Ninnix96/Inkling-2-Mini-DSpark-GGUF` has the same layout | ISTA's DSpark variant (above): 3 layers, block 8 | **Yes, in the Inkling profile** (Q8_0), ported from llama.cpp b12720 (greedy drafting). |
 | Inkling 2 Mini | `incoai/Inkling-2-Mini-DFlash2` (and its GGUF repos) | DFlash2 | No. |
 

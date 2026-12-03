@@ -4,6 +4,7 @@
 	import * as Collapsible from '$lib/components/ui/collapsible';
 	import * as DropdownMenu from '$lib/components/ui/dropdown-menu';
 	import * as Tooltip from '$lib/components/ui/tooltip';
+	import WebSearchToggle from '$lib/components/app/mcp/WebSearchToggle.svelte';
 	import { toolsStore } from '$lib/stores/tools.svelte';
 	import { CLI_FLAGS } from '$lib/constants';
 	import { mcpStore } from '$lib/stores/mcp.svelte';
@@ -21,6 +22,8 @@
 	</DropdownMenu.SubTrigger>
 
 	<DropdownMenu.SubContent class="w-72 p-0">
+		<WebSearchToggle menu />
+		<DropdownMenu.Separator class="mx-0" />
 		{#if toolsPanel.totalToolCount === 0}
 			{#if toolsStore.loading}
 				<div class="px-3 py-4 text-center text-sm text-muted-foreground">
@@ -107,6 +110,9 @@
 									<Checkbox
 										{checked}
 										{indeterminate}
+										disabled={group.tools.every((tool) =>
+											toolsStore.isAppManagedTool(tool.function.name)
+										)}
 										onCheckedChange={() => toolsStore.toggleGroup(group)}
 										class="mr-2 h-4 w-4 shrink-0"
 									/>
@@ -128,9 +134,11 @@
 										type="button"
 										class="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-sm transition-colors hover:bg-muted/50"
 										onclick={() => toolsStore.toggleTool(tool.function.name)}
+										disabled={toolsStore.isAppManagedTool(tool.function.name)}
 									>
 										<Checkbox
 											checked={toolsStore.isToolEnabled(tool.function.name)}
+											disabled={toolsStore.isAppManagedTool(tool.function.name)}
 											onCheckedChange={() => toolsStore.toggleTool(tool.function.name)}
 											class="h-4 w-4 shrink-0"
 										/>

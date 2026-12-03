@@ -3,13 +3,14 @@
 This repository started from `davide-troiani/moeshift`. Its goal is now the best engine for one
 model on one machine:
 
-- **Model:** Qwen 3.8 Flash Next, ISTA-DASLab GSQ-RCO IQ3_XXS (GGUF plus prepared experts).
-- **Second model:** Qwen3.6-35B-A3B, unsloth UD-Q6_K_XL, for its own app. Changes for it are
-  welcome when they do not make Flash Next slower or change its output.
-- **Third model:** Inkling 2 Mini, ISTA-DASLab GSQ-RCO IQ3_S (GGUF plus prepared experts), for its
-  own app, and an active optimization target. Changes for it must not regress the other models:
-  Flash Next, Flash Next Coder and Qwen3.6 must stay as fast and keep their output, verified against
-  the previous build.
+- **Model:** Inkling 2 Mini, ISTA-DASLab GSQ-RCO IQ3_S (GGUF plus prepared experts), the everyday
+  model and the main optimization target. It was chosen over Flash Next Coder in a blind comparison
+  ([inkling_vs_coder.md](inkling_vs_coder.md)).
+- **Other models,** each with its own app: Qwen 3.8 Flash Next, ISTA-DASLab GSQ-RCO IQ3_XXS; Flash
+  Next Coder, its expert-pruned variant (GSQ-RCO IQ1_M); and Qwen3.6-35B-A3B, unsloth UD-Q6_K_XL.
+  Changes must not regress them: they must stay as fast and keep their output, verified against
+  the previous build. Changes for them are welcome on the same terms, and must not make Inkling
+  slower or change its output.
 - **Machine:** Mac Studio, Apple M5 Max, 36 GB unified memory, 512 GB internal SSD.
 
 Changes may specialize for these models and this machine. Other models, chips and platforms are not

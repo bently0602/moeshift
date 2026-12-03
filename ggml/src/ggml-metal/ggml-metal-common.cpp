@@ -620,36 +620,42 @@ void ggml_graph_optimize(ggml_cgraph * gf) {
             }
         }
 
-        // keep a one-token Inkling short convolution together (llama_model_inkling2_loop::graph::convolve):
-        // the CONCAT of the past inputs and the new one, the copy of its tail into the cache, the SSM_CONV,
-        // the residual ADD and the SCALE, with the views between them, so one kernel can compute it
-        // (ggml_metal_op_inkling_conv). The copy must already follow the CONCAT; the later nodes move up,
-        // which needs every input they read to be computed before the CONCAT.
-        if (node.op() == GGML_OP_CONCAT && ggml_get_op_params_i32(node.node, 0) == 0 && node.node->ne[0] == 4 &&
-                node.node->ne[2] == 1 && node.node->ne[3] == 1 && node.node->src[1] && node.node->src[1]->ne[0] == 1) {
+        // keep a short convolution of 1-4 Inkling tokens together (llama_model_inkling2_loop::graph::convolve):
+        // the CONCAT of the past inputs and the new ones, the copies of its tails into the cache's rollback
+        // planes, the SSM_CONV, the residual ADD and the SCALE, with the views between them, so one kernel can
+        // compute it (ggml_metal_op_inkling_conv). The copies must already follow the CONCAT; the later nodes
+        // move up, which needs every input they read to be computed before the CONCAT.
+        if (node.op() == GGML_OP_CONCAT && ggml_get_op_params_i32(node.node, 0) == 0 && node.node->src[1] &&
+                node.node->src[1]->ne[0] >= 1 && node.node->src[1]->ne[0] <= 4 &&
+                node.node->ne[0] == 3 + node.node->src[1]->ne[0] && node.node->ne[2] == 1 && node.node->ne[3] == 1) {
             ggml_tensor * x = node.node;
             std::vector<int> group;
-            // the tail view and the copy into the cache, with only views in between
-            int j = i + 1;
-            int cpy = -1;
-            for (; j < n && j < i + 8 && !taken[j]; j++) {
+            std::vector<int> cpys;
+            // the tail views and the copies into the cache, with only views in between; a view joins the group
+            // only when a copy of a tail follows it
+            std::vector<int> views;
+            int last = i;
+            for (int j = i + 1; j < n && j < i + 16 && !taken[j] && cpys.size() < 4; j++) {
                 ggml_tensor * t = gf->nodes[j];
                 if (t->op == GGML_OP_VIEW) {
-                    group.push_back(j);
+                    views.push_back(j);
                     continue;
                 }
-                if (t->op == GGML_OP_CPY && t->src[0]->view_src == x) {
-                    cpy = j;
-                    group.push_back(j);
+                if (t->op != GGML_OP_CPY || t->src[0]->view_src != x) {
+                    break;
                 }
-                break;
+                group.insert(group.end(), views.begin(), views.end());
+                views.clear();
+                group.push_back(j);
+                cpys.push_back(j);
+                last = j;
             }
             // the convolution, its reshape, the residual add and the scale
             const ggml_op chain[] = { GGML_OP_SSM_CONV, GGML_OP_RESHAPE, GGML_OP_ADD, GGML_OP_SCALE };
             int found = 0;
             const ggml_tensor * prev = x;
             std::vector<int> moved;
-            for (int k = j + 1; cpy >= 0 && found < 4 && k < n && k < i + 64; k++) {
+            for (int k = last + 1; !cpys.empty() && found < 4 && k < n && k < i + 64; k++) {
                 ggml_tensor * t = gf->nodes[k];
                 const bool next = t->op == chain[found] && !taken[k] &&
                     (t->src[0] == prev || (chain[found] == GGML_OP_ADD && t->src[1] == prev));
@@ -671,7 +677,7 @@ void ggml_graph_optimize(ggml_cgraph * gf) {
                     ok = known;
                     // no node passed over writes into what it reads
                     const ggml_tensor * base = src->view_src ? src->view_src : src;
-                    for (int k = j + 1; ok && k < moved[a]; k++) {
+                    for (int k = last + 1; ok && k < moved[a]; k++) {
                         const ggml_tensor * t = gf->nodes[k];
                         if (std::find(moved.begin(), moved.end(), k) != moved.end()) continue;
                         // views only read; anything else on a view of it writes into it
@@ -684,7 +690,9 @@ void ggml_graph_optimize(ggml_cgraph * gf) {
                     node.add_fused(gf->nodes[k]);
                     taken[k] = true;
                 }
-                node.extra_dst.push_back(gf->nodes[cpy]);
+                for (int k : cpys) {
+                    node.extra_dst.push_back(gf->nodes[k]);
+                }
                 for (int k : moved) {
                     node.add_fused(gf->nodes[k]);
                     taken[k] = true;

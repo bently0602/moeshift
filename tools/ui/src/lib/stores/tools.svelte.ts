@@ -1,6 +1,7 @@
 import type { OpenAIToolDefinition, ToolEntry, ToolGroup } from '$lib/types';
 import { ToolsService } from '$lib/services/tools.service';
 import { mcpStore } from '$lib/stores/mcp.svelte';
+import { serverStore } from '$lib/stores/server.svelte';
 import { HealthCheckStatus, JsonSchemaType, ToolCallType, ToolSource } from '$lib/enums';
 import { config } from '$lib/stores/settings.svelte';
 import {
@@ -208,39 +209,28 @@ class ToolsStore {
 	/** Only enabled tool definitions (for sending to the API) */
 	get enabledToolDefinitions(): OpenAIToolDefinition[] {
 		return this.allTools
-			.filter((t) => !this._disabledTools.has(t.definition.function.name))
+			.filter((t) => this.isToolEnabled(t.definition.function.name))
 			.map((t) => t.definition);
 	}
 
-	/**
-	 * Returns enabled tool definitions for sending to the LLM.
-	 * MCP tools use properly normalized schemas from mcpStore.
-	 * Filters out tools disabled via the UI checkboxes.
-	 */
-	getEnabledToolsForLLM(): OpenAIToolDefinition[] {
-		const disabled = this._disabledTools;
-		const result: OpenAIToolDefinition[] = [];
-
-		for (const tool of this._builtinTools) {
-			if (!disabled.has(tool.function.name)) {
-				result.push(tool);
+	/** Keep the advertised definition and its route together for each name. */
+	getEnabledToolEntriesForLLM(mcp?: typeof mcpStore): Map<string, ToolEntry> {
+		const entries: ToolEntry[] = [
+			...this._builtinTools.map((definition) => ({ source: ToolSource.BUILTIN, definition })),
+			...(mcp?.getToolEntriesForLLM() ?? []),
+			...this.customTools.map((definition) => ({ source: ToolSource.CUSTOM, definition }))
+		];
+		const enabled = new Map<string, ToolEntry>();
+		for (const tool of entries) {
+			const name = tool.definition.function.name;
+			if (
+				!enabled.has(name) &&
+				(!this._disabledTools.has(name) || this.isAppManagedEntry(tool, mcp))
+			) {
+				enabled.set(name, tool);
 			}
 		}
-
-		// MCP tools with properly normalized schemas
-		for (const tool of mcpStore.getToolDefinitionsForLLM()) {
-			if (!disabled.has(tool.function.name)) {
-				result.push(tool);
-			}
-		}
-
-		for (const tool of this.customTools) {
-			if (!disabled.has(tool.function.name)) {
-				result.push(tool);
-			}
-		}
-
-		return result;
+		return enabled;
 	}
 
 	get allToolDefinitions(): OpenAIToolDefinition[] {
@@ -263,11 +253,29 @@ class ToolsStore {
 		return this._disabledTools;
 	}
 
+	isAppManagedTool(toolName: string): boolean {
+		return (
+			!!serverStore.chatToolMode &&
+			(this._builtinTools.some((tool) => tool.function.name === toolName) ||
+				mcpStore.isAppWebSearchTool(toolName))
+		);
+	}
+
+	isAppManagedEntry(tool: ToolEntry, mcp?: typeof mcpStore): boolean {
+		return (
+			!!serverStore.chatToolMode &&
+			(tool.source === ToolSource.BUILTIN ||
+				(tool.serverId !== undefined &&
+					!!mcp?.isAppWebSearchTool(tool.definition.function.name, tool.serverId)))
+		);
+	}
+
 	isToolEnabled(toolName: string): boolean {
-		return !this._disabledTools.has(toolName);
+		return !this._disabledTools.has(toolName) || this.isAppManagedTool(toolName);
 	}
 
 	toggleTool(toolName: string): void {
+		if (this.isAppManagedTool(toolName)) return;
 		if (this._disabledTools.has(toolName)) {
 			this._disabledTools.delete(toolName);
 		} else {
@@ -277,6 +285,7 @@ class ToolsStore {
 	}
 
 	setToolEnabled(toolName: string, enabled: boolean): void {
+		if (this.isAppManagedTool(toolName)) return;
 		if (enabled) {
 			this._disabledTools.delete(toolName);
 		} else {
@@ -290,8 +299,11 @@ class ToolsStore {
 	 */
 	enableAllToolsForServer(serverId: string): void {
 		const connection = mcpStore.getConnections().get(serverId);
-		if (!connection) return;
-		for (const tool of connection.tools) {
+		const health = mcpStore.getHealthCheckState(serverId);
+		const tools =
+			connection?.tools ?? (health.status === HealthCheckStatus.SUCCESS ? health.tools : []);
+		if (tools.length === 0) return;
+		for (const tool of tools) {
 			this._disabledTools.delete(tool.name);
 		}
 		this.persistDisabledTools();
@@ -351,48 +363,21 @@ class ToolsStore {
 	}
 
 	/** Get the display label for the server that owns a given tool. */
-	getToolServerLabel(toolName: string): string {
-		for (const entry of this.allTools) {
-			if (entry.definition.function.name === toolName) {
-				if (entry.serverName) {
-					return mcpStore.getServerDisplayName(entry.serverName);
-				}
-				if (entry.source === ToolSource.BUILTIN) {
-					return TOOL_SERVER_LABELS[ToolSource.BUILTIN];
-				}
-				if (entry.source === ToolSource.CUSTOM) {
-					return TOOL_SERVER_LABELS[ToolSource.CUSTOM];
-				}
-			}
-		}
-		return '';
+	getToolServerLabel(tool: ToolEntry): string {
+		if (tool.source === ToolSource.MCP) return tool.serverName ?? '';
+		return TOOL_SERVER_LABELS[tool.source];
 	}
 
 	/** Build a permission key with category prefix, e.g. "mcp-<serverId>:tool_name" */
-	getPermissionKey(toolName: string): string | null {
-		for (const entry of this.allTools) {
-			if (entry.definition.function.name === toolName) {
-				switch (entry.source) {
-					case ToolSource.BUILTIN:
-						return `builtin:${toolName}`;
-					case ToolSource.CUSTOM:
-						return `custom:${toolName}`;
-					case ToolSource.MCP:
-						if (entry.serverId) {
-							return `mcp-${entry.serverId}:${toolName}`;
-						}
-						return `mcp:${toolName}`;
-					default:
-						return null;
-				}
-			}
-		}
-		return null;
+	getPermissionKey(tool: ToolEntry): string {
+		const prefix =
+			tool.source === ToolSource.MCP && tool.serverId ? `mcp-${tool.serverId}` : tool.source;
+		return `${prefix}:${tool.definition.function.name}`;
 	}
 
 	/** Check if there are any enabled tools available (builtin, MCP, or custom). */
 	get hasEnabledTools(): boolean {
-		return this.getEnabledToolsForLLM().length > 0;
+		return this.getEnabledToolEntriesForLLM(mcpStore).size > 0;
 	}
 
 	async fetchBuiltinTools(): Promise<void> {

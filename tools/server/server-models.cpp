@@ -1493,10 +1493,21 @@ server_http_proxy::server_http_proxy(
         pipe->close_write();
     };
 
+    // A cancelled request also closes the connection to the destination, so that it notices at
+    // once: otherwise it notices only when it next writes, and a server still processing a prompt
+    // finishes the prompt first.
+    const std::function<bool()> stop_upstream = [cli, should_stop]() {
+        if (!should_stop()) {
+            return false;
+        }
+        cli->stop();
+        return true;
+    };
+
     // wire up the receive end of the pipe
-    this->next = [pipe, should_stop](std::string & out) -> bool {
+    this->next = [pipe, stop_upstream](std::string & out) -> bool {
         msg_t msg;
-        bool has_next = pipe->read(msg, should_stop);
+        bool has_next = pipe->read(msg, stop_upstream);
         if (!msg.data.empty()) {
             out = std::move(msg.data);
         }
@@ -1608,7 +1619,7 @@ server_http_proxy::server_http_proxy(
     // wait for the first chunk (headers)
     {
         msg_t header;
-        if (pipe->read(header, should_stop)) {
+        if (pipe->read(header, stop_upstream)) {
             SRV_DBG("%s", "received response headers\n");
             this->status  = header.status;
             this->headers = std::move(header.headers);

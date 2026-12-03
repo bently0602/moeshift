@@ -48,6 +48,7 @@ import {
 	sanitizeHeaders,
 	throwIfAborted,
 	isAbortError,
+	withAbortSignal,
 	createBase64DataUrl,
 	getRequestUrl,
 	getRequestMethod,
@@ -496,6 +497,7 @@ export class MCPService {
 	 * @param capabilities - Optional client capability declaration
 	 * @param onPhase - Optional callback for connection phase progress updates
 	 * @param listChangedHandlers - Optional handlers for server-initiated list change notifications
+	 * @param signal - Optional cancellation for the handshake and initial tool discovery
 	 * @returns Full connection object with client, transport, tools, server info, and timing
 	 * @throws {Error} If transport creation or connection fails
 	 */
@@ -505,8 +507,10 @@ export class MCPService {
 		clientInfo?: Implementation,
 		capabilities?: ClientCapabilities,
 		onPhase?: MCPPhaseCallback,
-		listChangedHandlers?: ListChangedHandlers
+		listChangedHandlers?: ListChangedHandlers,
+		signal?: AbortSignal
 	): Promise<MCPConnection> {
+		throwIfAborted(signal);
 		const startTime = performance.now();
 		const effectiveClientInfo = clientInfo ?? DEFAULT_MCP_CONFIG.clientInfo;
 		const effectiveCapabilities = capabilities ?? DEFAULT_MCP_CONFIG.capabilities;
@@ -558,6 +562,10 @@ export class MCPService {
 				listChanged: listChangedHandlers
 			}
 		);
+		const closeClient = async () => {
+			transport.onclose = undefined;
+			await client.close().catch(console.warn);
+		};
 
 		const runtimeErrorHandler = (error: Error) => {
 			// Ignore errors that are expected when the SDK's transport is closed,
@@ -600,12 +608,18 @@ export class MCPService {
 		);
 
 		try {
-			await client.connect(transport);
+			throwIfAborted(signal);
+			await withAbortSignal(client.connect(transport, signal ? { signal } : undefined), signal);
 			// Transport diagnostics are only for the initial handshake, not long-lived traffic.
 			stopPhaseLogging();
 			client.onerror = runtimeErrorHandler;
 		} catch (error) {
 			client.onerror = runtimeErrorHandler;
+			if (signal?.aborted) {
+				stopPhaseLogging();
+				await closeClient();
+				throw error;
+			}
 			const url =
 				(serverConfig.useProxy ?? false)
 					? buildProxiedUrl(serverConfig.url)
@@ -678,37 +692,10 @@ export class MCPService {
 			console.log(`[MCPService][${serverName}] Connected, listing tools...`);
 		}
 
-		const tools = await this.listTools({
+		const connection: MCPConnection = {
 			client,
 			transport,
 			tools: [],
-			serverName,
-			transportType,
-			connectionTimeMs: 0,
-			requestTimeoutMs:
-				serverConfig.requestTimeoutMs ?? DEFAULT_MCP_CONFIG.requestTimeoutSeconds * 1000
-		});
-
-		const connectionTimeMs = Math.round(performance.now() - startTime);
-
-		// Phase: Connected
-		onPhase?.(
-			MCPConnectionPhase.CONNECTED,
-			this.createLog(
-				MCPConnectionPhase.CONNECTED,
-				`Connection established with ${tools.length} tools (${connectionTimeMs}ms)`
-			)
-		);
-		if (import.meta.env.DEV && import.meta.env.VITE_DEBUG) {
-			console.log(
-				`[MCPService][${serverName}] Initialization complete with ${tools.length} tools in ${connectionTimeMs}ms`
-			);
-		}
-
-		return {
-			client,
-			transport,
-			tools,
 			serverName,
 			transportType,
 			serverInfo,
@@ -716,10 +703,35 @@ export class MCPService {
 			clientCapabilities: effectiveCapabilities,
 			protocolVersion: DEFAULT_MCP_CONFIG.protocolVersion,
 			instructions,
-			connectionTimeMs,
+			connectionTimeMs: 0,
 			requestTimeoutMs:
 				serverConfig.requestTimeoutMs ?? DEFAULT_MCP_CONFIG.requestTimeoutSeconds * 1000
 		};
+
+		try {
+			throwIfAborted(signal);
+			connection.tools = await withAbortSignal(this.listTools(connection, signal), signal);
+		} catch (error) {
+			await closeClient();
+			throw error;
+		}
+		connection.connectionTimeMs = Math.round(performance.now() - startTime);
+
+		// Phase: Connected
+		onPhase?.(
+			MCPConnectionPhase.CONNECTED,
+			this.createLog(
+				MCPConnectionPhase.CONNECTED,
+				`Connection established with ${connection.tools.length} tools (${connection.connectionTimeMs}ms)`
+			)
+		);
+		if (import.meta.env.DEV && import.meta.env.VITE_DEBUG) {
+			console.log(
+				`[MCPService][${serverName}] Initialization complete with ${connection.tools.length} tools in ${connection.connectionTimeMs}ms`
+			);
+		}
+
+		return connection;
 	}
 
 	/**
@@ -733,13 +745,16 @@ export class MCPService {
 			console.log(`[MCPService][${connection.serverName}] Disconnecting...`);
 		}
 
-		try {
-			// Terminate the session first for streamable-http transports to cleanly
-			// close streams, matching the inspector's disconnect flow.
-			if (connection.transport instanceof StreamableHTTPClientTransport) {
+		// Terminate the remote session when possible, then always close the local client.
+		if (connection.transport instanceof StreamableHTTPClientTransport) {
+			try {
 				await connection.transport.terminateSession();
+			} catch (error) {
+				console.warn(`[MCPService][${connection.serverName}] Error terminating session:`, error);
 			}
+		}
 
+		try {
 			// Clear error handlers before closing to prevent noise from expected
 			// abort errors during shutdown. The inspector avoids this entirely
 			// by not setting onerror, but since we use it for protocol logging,
@@ -762,14 +777,14 @@ export class MCPService {
 	 * @param connection - The MCP connection to query
 	 * @returns Array of available tools, or empty array on error
 	 */
-	static async listTools(connection: MCPConnection): Promise<Tool[]> {
+	static async listTools(connection: MCPConnection, signal?: AbortSignal): Promise<Tool[]> {
 		try {
-			const result = await connection.client.listTools();
+			const result = await connection.client.listTools(undefined, signal ? { signal } : undefined);
 
 			return result.tools ?? [];
 		} catch (error) {
 			// Let session-expired errors propagate for reconnection handling
-			if (this.isSessionExpiredError(error)) {
+			if (signal?.aborted || this.isSessionExpiredError(error)) {
 				throw error;
 			}
 

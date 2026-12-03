@@ -26,9 +26,14 @@ The server fills each batch with available prompt tokens up to the configured
 limit. Context checkpoints split it further: the last 4 tokens of a prompt form
 their own batch, so that the checkpoint taken before them can be restored by the
 next request, whose re-rendered history differs from this prompt only in those
-tokens. The worker keeps one checkpoint, takes it whatever the distance to the
-previous one (`checkpoint_min_step` 0), and does not split the batch before the
-latest user message, whose checkpoint the end checkpoint would replace anyway. Batches of 1,024 tokens or more use the prefill
+tokens. The Qwen profiles keep one checkpoint, take it whatever the distance to
+the previous one (`checkpoint_min_step` 0), and do not split the batch before the
+latest user message, whose checkpoint the end checkpoint would replace anyway.
+The Inkling 2 Mini profile keeps two and also splits the batch before the latest
+user message, so that an edited or retried message restores the checkpoint taken
+there; it does so only when at least 512 tokens precede that message, since the
+extra batch can reread most experts (about 0.6 s) and a shorter prefix does not
+save that back. Batches of 1,024 tokens or more use the prefill
 pipeline (below). Smaller ones read only the experts they use into the shared
 bank, which is reused across layers: 512 slots cover Flash Next's 512 experts;
 256 cover Qwen3.6's 256 experts. Inkling 2 Mini's 128-slot bank serves every
@@ -83,6 +88,14 @@ it. A prefill reads every expert once, so caching its reads would replace the
 experts decode keeps cached, which serve most decode misses and part of the next
 prefill. The worker sets `LLAMA_MOE_F_NOCACHE=auto`; the expert files switch at
 each phase change.
+
+Expert files that fit in a third of physical memory are read through the file
+cache in prefill too (`LLAMA_MOE_F_NOCACHE=0`; the worker logs "fit in the file
+cache"). On the 36 GB Mac that is Inkling 2 Mini (8.9 GB of experts); Flash Next,
+Flash Next Coder and Qwen3.6 keep bypassing it. A bypassing read uses pages
+already cached but adds none, so once Inkling's experts had left the cache (after
+a restart, for example), every prefill batch read them from the SSD again
+([measurements](../../MACM5MAX36GB.md#inkling-prefill-reads-through-the-file-cache-uncommitted)).
 
 ## Code and verification
 

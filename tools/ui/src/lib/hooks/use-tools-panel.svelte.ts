@@ -36,6 +36,7 @@ export function useToolsPanel(): UseToolsPanelReturn {
 			(g) =>
 				g.source !== ToolSource.MCP ||
 				!g.serverId ||
+				g.serverId === mcpStore.appWebSearchServer?.id ||
 				conversationsStore.isMcpServerEnabledForChat(g.serverId)
 		)
 	);

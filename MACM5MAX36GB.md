@@ -4497,7 +4497,8 @@ Interleaved, two rounds, the app profiles through the router, against the build 
   structures in the table would save about 2.5–3 ms more (+8–10%).
 - `test-llama-archs -a inkling2_loop` still matches the CPU (NMSE 2.2e-7, synthetic weights; it may
   not run the one-token path); `test-backend-ops -o SSM_CONV` and `-o CONCAT` on Metal pass.
-- Not tested: speculative decoding with Inkling (two-row steps keep the separate kernels), several
+- Not tested: speculative decoding with Inkling (two-row steps keep the separate kernels; later
+  fused, see [below](#short-convolution-fusion-for-speculative-checks-uncommitted)), several
   sequences.
 
 Scripts and results: `/Volumes/Data/moeshift-scratch/ink/prof/` (`k2.py`, the per-kernel and dispatch
@@ -5050,11 +5051,528 @@ in the background and adds `mmproj` from the next start; its self-test checks th
 vision exactly when the setting is on and the encoder present (passed on, off, and with the encoder
 still downloading). Streaming works for text and images.
 
+**A failed image no longer stops the worker.** The three image error paths in
+`update_slots` (the encoder or decode failing, an image too large for the draft's batch, the draft
+refusing the image positions) released the slot and then continued the image loop, whose condition
+reads the released slot's task: the worker crashed after sending the error, and every later request
+failed. They now leave the loop, release the slot and clear its cached prompt (the target may already
+hold the image's cells and convolution state, which the cached tokens do not include), and the worker
+serves the next request. Checked by forcing each path in a temporary build (Inkling profile with
+DSpark and the encoder, an 8,192-token worker): before, the worker died after the first error; after,
+each path answered HTTP 500 with a JSON error, the next text request and a repeat of both succeeded,
+and both text answers were byte-identical to a run without a forced failure. Without one, image
+requests answered as before (24 greedy tokens, the same on a repeat); the change only touches the
+error paths. Scripts and logs: `/Volumes/Data/moeshift-scratch/imgfail/` (`imgfail.sh <mode> <name>`).
+
 Not tested: image quality against the reference PyTorch model, several images in one request,
 images with tool calls, long conversations with images. Flash Next, the Coder and Qwen3.6 were not
 rerun: their prepared files are no longer on this Mac. Their text paths do not reach the changed
 code except the worker's error replies.
 Scripts and results: `/Volumes/Data/moeshift-scratch/vision/`, `ink-tool/mediatest.cpp`.
+
+## Inkling prompt reuse on follow-ups
+
+The server compared the earliest position of the combined convolution and sliding-window attention
+cache with the start of the attention window. The convolution tracks state at the end of the
+prefix, so its position made the server discard valid attention data and reject checkpoints even
+when the whole conversation prefix matched. Inkling with prepared experts now checks the attention
+window separately, then tries to trim the convolution and draft states at the prefix boundary.
+When this fails, it can restore a checkpoint at or before that boundary and replay the suffix.
+
+Measured on this Mac with DSpark, image input enabled, the local tool schemas, and a synthetic
+conversation on a 4,096-token worker. Prefill token counts come from the completion response.
+
+| Request | Tokens processed before | Tokens processed after |
+|---|---:|---:|
+| Text follow-up | 2,358 | 16 |
+| Same text request repeated | 2,358 | 4 |
+| Follow-up with thinking enabled | 2,418 | 16 |
+| Follow-up in a chat with an image | 1,861 | 16 |
+| Same image request repeated | 1,861 | 4 |
+
+All eight greedy responses, including the initial requests, matched the previous build. Turning
+off the vision encoder also gave the same five text responses and cache counts. The idle
+`/slots` cache counter resets on completion, so use the response's `usage.prompt_tokens_details`
+or `timings` to measure reuse. Flash Next, Flash Next Coder and Qwen3.6 were not benchmarked because
+their prepared models are unavailable on this Mac. They still use the existing server cache path.
+Longer conversations and contexts above the 4,096-token test worker were not measured here.
+
+Inkling also discards checkpoints whose last saved position equals the first position to replay.
+A two-checkpoint test with DSpark and an edit at token position 880 reproduced a stale restore in
+the previous build. The fixed build restored the preceding 880-token checkpoint, processed the
+two remaining tokens, and matched the uncached greedy answer both on the edit and on a repeat.
+
+Inkling rewinds an exact match to the start of the final media chunk when that chunk contains the
+last prompt token. Cache trims accept the boundary between adjacent media chunks and reject a cut
+inside either chunk. `test-server-tokens` reproduced `Chunk not found` at an adjacent-image boundary
+in the previous build and now covers both boundary cases. The standard chat template appends text
+after images, so the terminal-image rewind was checked at the token-cache level.
+
+On the 4,096-token Inkling worker with DSpark and one checkpoint, all 12 greedy samples and their
+prefill counts matched the previous build. Repeating the two-image request processed 4 of 2,015
+prompt tokens. Replacing its second image fell back to a full 2,340-token prefill and matched the
+uncached response.
+
+### Web chat KV warm-up with tools
+
+The optional **Pre-fill KV cache after response** setting now uses the tool definitions and full
+transcript of the completed chat, including assistant tool calls and tool results. The browser
+uses the same request builder for warm-up and chat. It starts warm-up after title generation,
+when the worker is idle.
+
+Measured on a 4,096-token Inkling worker with DSpark, one checkpoint, the local tool definitions
+and a sample web search definition. The paired runs used the same prompt and temperature zero.
+
+| RAM prompt cache | Warm-up tokens before → after | Follow-up tokens before → after |
+|---|---:|---:|
+| App setting, 4,096 MiB | 833 → 1 | 14 → 15 |
+| Disabled | 833 → 1 | 2,451 → 15 |
+
+Both runs kept the expected final answers (`Chicago, Edinburgh` and `London`). The app setting
+produced different follow-up reasoning text. The browser regression test also checks tool order,
+disabled tools, and preservation of a tool call and its result. Flash Next, Flash Next Coder and
+Qwen3.6 were unavailable for model-level comparisons.
+
+## Context checkpoints for Inkling (uncommitted)
+
+With one checkpoint, the one near the end of each prompt replaced every earlier one, so editing or
+retrying the latest message reread the whole conversation. The Inkling profile now keeps two
+(`ctx-checkpoints: 2`), and the server then splits the prompt batch before the latest user message
+and takes a checkpoint there.
+
+**The split's cost.** For Inkling an extra prompt batch can reread most experts: 12 cold prompts
+with a 31-token system prompt took 0.58–0.73 s longer each (three interleaved rounds, 2.27–2.82 s
+against 2.89–3.55 s), a 10-token prefix nothing measurable. A checkpoint after so short a prefix
+saves less than that, and the first batch under 32 tokens also takes the mat-vec expert kernels
+(`ne21_mm_id_min`), which round differently. So for Inkling the server splits there only when at
+least 512 tokens precede the latest user message (`n_before_user_min_inkling`,
+`tools/server/server-context.cpp`): a long conversation's later turns, or long tool definitions.
+Other profiles keep one checkpoint and never split there.
+
+**Chat actions** (`harness.py`), a worker started directly with the app profile (DSpark, image
+input, 131,072-token limit), greedy, 48 tokens, the system prompt and 3 tool definitions (331
+tokens) before a 1.6k-token document. Two interleaved rounds; tokens processed and prompt time:
+
+| Request | 1 checkpoint | 2 checkpoints |
+|---|---:|---:|
+| First message (1,951 tokens) | 1,951, 3.08–3.29 s | 1,951, 3.28–3.33 s |
+| Follow-up / the same request again | 21, 0.50–0.55 s / 4, 0.14 s | 21, 0.53–0.56 s / 4, 0.14 s |
+| **Edit the latest message** | 2,015, 3.01–3.27 s | **14, 0.40 s** |
+| Edit the first message / new chat with the same system prompt | 1,950 / 1,872, about 3 s | same |
+| Image chat (2 images), follow-up, second image replaced | 869 / 16 / 869 | same |
+| Back to the first chat after the others (full reread) | 2,078, 3.17–3.34 s | 2,078, 3.60–3.67 s |
+| Peak worker footprint | 8,864 MB | 9,036 MB |
+
+The full reread pays for one extra batch (+0.4 s), which lets the latest message of that chat be
+edited afterwards. At 39,076 tokens (`--long 120000`, the same document and tools), one run each:
+
+| Request | 1 checkpoint | 2 checkpoints |
+|---|---:|---:|
+| First message | 65.74 s | 65.70 s |
+| **Edit the latest message** | 39,140 tokens, 65.53 s | **14 tokens, 0.45 s** |
+| Peak worker footprint | 10,986 MB | 11,256 MB |
+
+A checkpoint holds the sliding-window cache (window 1,024 plus a prompt batch: 4,096 cells, at most
+354 MiB from about 4,000 tokens on; since [trimmed to the window](#smaller-context-checkpoints-for-inkling-uncommitted),
+96.7 MiB), the convolution state and the draft's state; a prompt cached in
+RAM keeps its slot's checkpoints, so the 4,096 MiB `cache-ram` limit holds fewer conversations. No
+swap in any run.
+
+**Output.** First messages are byte-identical to the one-checkpoint profile: 12 cold prompts each
+with the short system prompt and with none, without drafting so that every position has
+probabilities, all 24 identical (mean KLD 0, top-20 log-probabilities). The chat actions gave the
+same answers except two: the follow-up after a restored edit, which matched the full reread's answer
+instead, and at 39k tokens the first follow-up, whose 21 new tokens are now split before the user
+message into smaller batches.
+Answers after a restored checkpoint can differ from a full reread wherever the remaining tokens form
+a batch under 32 tokens, as follow-ups already do: `llama-perplexity` (4 chunks of 512) with 4–31
+token batches against 512, mean KLD 0.0035–0.0038, 97.5–98.3% the same top token, PPL 2.787–2.790
+against 2.793 (± 0.14); 32–256 token batches gave exactly the 512-token logits. Without the 512-token
+minimum, the 31-token system prompt split made 8 of 12 cold answers differ.
+
+Not improved: replacing an image (no checkpoint is taken after an image chunk), editing an older
+message, and a new chat reusing the system prompt (the end checkpoints push it out). Not tested:
+Flash Next, Flash Next Coder and Qwen3.6 (their profiles keep one checkpoint and the server change
+applies to Inkling only; their prepared files are not on this Mac), agent workloads, contexts past
+39k tokens. Scripts and results: `/Volumes/Data/moeshift-scratch/ckpt/` (`harness.py`, `qual.py`,
+`summ.py`, `kld/ub.sh`).
+
+## Short-convolution fusion for speculative checks (uncommitted)
+
+The [short-convolution fusion](#inklings-gpu-kernels-and-the-short-convolution-fusion-uncommitted)
+covered one token, but with the shipped profile (DSpark, up to 2 drafted tokens) most generation steps
+check 2 or 3 tokens: a typical request here drafted 33 tokens over about 21 steps. Those steps kept
+the separate kernels, plus one copy per rollback plane of the convolution cache (plane k: the inputs
+before the last k tokens, so that `llama_memory_recurrent::seq_rm` can roll a rejected draft back).
+
+**Change** (`ggml/src/ggml-metal/ggml-metal-common.cpp`, `ggml-metal-ops.cpp`, `ggml-metal.metal`,
+`ggml-metal-impl.h`): the graph optimizer keeps a convolution of 1-4 tokens together with all of its
+plane copies (a view joins the group only when a copy of a tail follows it), and the encoder runs 2-4
+tokens as one kernel, `kernel_inkling_conv_f32_2`/`_3`/`_4` (the token count fixed at compile time),
+writing every plane. Each token is `0 + dot` of 4, as `kernel_ssm_conv_f32_f32_batched_4` computes
+it, then the residual add and the scale, in the same order. One token keeps the original kernel. The
+fusion falls back to the separate kernels when a shape, a plane's offset, a use count or a memory
+overlap does not match; longer prompt batches are unchanged. The Qwen graphs' convolutions are
+followed by SILU, not this chain, so they never match.
+
+**Same output.** `llama-perplexity` (2 chunks of 512) with 1-, 2-, 3- and 4-token batches against
+the previous build's logits: mean KLD 0, 100% the same top token, PPL 2.984558 both (the maximum,
+5e-5, is the logit file's precision: two runs of one build show the same). With the debug log, a
+3-token step fuses all 176 convolutions that a 1-token step does. The 8 generation tasks through the
+router with the app profile (and two checkpoints), interleaved, two rounds: every response
+byte-identical to the previous build, with the same draft acceptance, so rejected drafts roll back
+as before.
+
+| Task, tok/s | Previous build | This build |
+|---|---:|---:|
+| config | 53.08–53.11 | 55.08–55.18 (+3.8%) |
+| whole-file | 50.09–50.29 | 51.94–52.22 (+3.8%) |
+| edit-call | 47.17–47.37 | 48.89–48.90 (+3.4%) |
+| explain-quote | 42.82–42.98 | 44.24–44.30 (+3.2%) |
+| edit-think | 47.13–47.78 | 48.18–49.33 (+2.7%) |
+| rewrite-fn | 44.97–47.38 | 48.92–49.21 (+6.3%; +3.3% against the faster round) |
+| story | 34.65–34.75 | 35.50–35.65 (+2.5%) |
+| summary | 35.07–35.18 | 35.92–36.10 (+2.5%) |
+| Peak footprint | 9,011 MB | 9,012–9,013 MB |
+
+Prompt times unchanged. Without drafting (only 1-token steps), three rounds in rotating order
+against the previous build and a fresh build of the previous source: config 35.23 / 35.32 / 35.30
+tok/s (previous / rebuilt previous / this build), story 36.68 / 36.75 / 36.67, summary 35.68 / 35.75 /
+35.67, all responses identical: no change beyond the ±0.2% between two builds of the same source. A
+first version that ran one token through a general loop over the tokens was 0.7% slower there, so
+one token keeps its own kernel.
+
+Scripts and results: `/Volumes/Data/moeshift-scratch/conv-mr/` (`pp.sh`, `run2.sh`, `ab2.sh`,
+`aa.sh`, `conv-mr.patch`).
+
+### Flash Next Coder regression check, to 120k tokens
+
+Flash Next's convolution is followed by SILU, so the fusion's checks reject it and its kernels are
+unchanged; this checks that, and the checkpoint and image changes above, end to end. Baseline: the
+same tree with the [failed-image fix](#image-input-for-inkling-uncommitted), the [Inkling checkpoint
+change](#context-checkpoints-for-inkling-uncommitted) and this fusion reversed (Metal files as
+committed). The Coder was prepared again into `~/.moeshift/models/` (experts verified; stripped GGUF
+33.26 GB). Each worker started as the router starts it, from the Coder app's config (`ctx-size`
+131,072, `q8_0` KV, n-gram drafting, `reasoning-effort` medium); greedy, prompt cache off. A fresh
+worker for the short group (warmup, two 72-token prompts, a coding prompt with thinking, 512–900
+tokens each) and one per long prompt (repository files with three access codes at 2%, 50% and 95%
+depth, [L1](#a-120k-token-context-l1)'s builder). Two interleaved rounds (base first, then new
+first), and three more of the short group; memory sampled every 200 ms.
+
+**Same output:** every response byte-identical between the builds in every round (8 requests, 5
+rounds for the short group), every long prompt recalled 3 of 3 codes.
+
+| Prompt | Prompt time, base / new | Generation tok/s, base / new | Peak footprint | Peak system-wide |
+|---|---:|---:|---:|---:|
+| 72 tokens (two prompts, rounds 3–5) | 0.8 / 0.8 s | 28.87 / 28.91 | 6.74–6.77 GB (short group) | 8.7–14.2 GB |
+| Coding, thinking on (rounds 3–5) | 1.0 / 1.0 s | 28.49 / 28.53 | | |
+| 8,019 tokens | 10.1 / 9.9 s | 23.41 / 23.81 | 7.08–7.11 GB | 10.0–13.3 GB |
+| 31,834 tokens | 51.7 / 51.7 s | 21.08 / 20.76 | 9.21–9.24 GB | 10.6–14.5 GB |
+| 63,955 tokens | 124.5 / 124.7 s | 19.10 / 18.95 | 11.67–11.71 GB | 14.3–17.6 GB |
+| 119,866 tokens | 304.4 / 304.5 s | 16.63 / 16.63 | 14.97–15.00 GB | 19.3–21.0 GB |
+
+- Means of the rounds (the short rows: rounds 3–5). Every difference is inside the run-to-run spread
+  (about ±1% for generation). The short group of round 1 (base, cold file cache after preparing)
+  was 8–16% slower and is left out; in round 2 the build that ran first was 0.5–2.8% slower on short
+  prompts; in rounds 3–5 single requests differed by up to ±1% in either direction, and the means by
+  0.2%.
+- Peak footprint matched within 30 MB at every length. Peak system-wide memory (internal + wired +
+  compressed, above the level before the worker started) varied by up to 5 GB between runs of
+  either build at the same length, not by build; it also counts other programs (the Inkling app
+  was open but idle, with no worker). Swap stayed at 0 throughout.
+- 120k: prompt about 5 minutes (394 tok/s), generation 16.6 tok/s, 15 GB footprint, 21 GB
+  system-wide at the peak, within 36 GB.
+
+Not tested: Flash Next itself and Qwen3.6 (their prepared files are not on this Mac; Flash Next
+runs the same graph code as the Coder), several sequences, agent workloads.
+Scripts and results: `/Volumes/Data/moeshift-scratch/coder-reg/` (`run.sh`, `run-short.sh`,
+`launch.py`, `summ.py`, `out/`).
+
+## DSpark drafting for Flash Next Coder (tried, not adopted)
+
+**Tried:** `shadowpa0327/Qwen3.8-Flash-Next-DSpark` (5 layers, block 7, Markov and confidence
+heads), converted to a Q8_0 `dflash` GGUF (717 MB) by a scratch converter following llama.cpp's
+DSparkModel. Its target layers are stored +1 because the engine reads layer inputs. The draft shares
+the target's embeddings and output head. The draft was trained on the mean of Flash Next's 4
+hyper-connection branches, so `qwen4exp` was given that mean as the layer input a draft reads; that
+graph change has been reverted. The draft was trained against the full Flash Next and was run on
+the Coder, the only one prepared on this Mac. The Coder app's config (n-gram drafting, 2-row
+checks, `ctx-size` 131,072) was used with only the drafting settings changed. Greedy, the 8 tasks of
+the [Qwen3.6 DSpark measurement](#dspark-drafting-for-qwen36-uncommitted), and a fresh worker per
+variant.
+
+**Acceptance is high.** With 1-token drafts, 84.8% were accepted: 93–100% on code and copy tasks,
+64–75% on prose. Feeding the layers one lower instead (the control without the +1) gave 81.0%,
+lower on all 8 tasks.
+
+**Speed does not follow.** All variants ran in one round; generation is compared with n-gram alone,
+and "same output" counts tasks that match no drafting:
+
+| Variant | Generation vs n-gram, 8-task mean | Drafts accepted | Same output | Peak footprint |
+|---|---:|---:|---:|---:|
+| No drafting | −7.9% | – | 8/8 | 9.0 GB |
+| n-gram (current profile) | – | 98.7% | 6/8 | 9.1 GB |
+| n-gram, then DSpark at confidence ≥ 0.5 | +1.3% (−2.5% to +10.7%) | 89.0% | 3/8 | 11.1 GB |
+| n-gram, then DSpark at confidence ≥ 0.7 | −1.6% | 95.1% | 4/8 | 11.1 GB |
+| Same at 0.7 with 2 drafted tokens (3-row checks) | −40% | 94.1% | 3/8 | 11.2 GB |
+
+- In the earlier round, DSpark alone with 1-token drafts was 4–7% faster than no drafting on code
+  and 3–8% slower on prose, behind n-gram on most tasks. 3-token drafts (4-row checks) gave
+  8–10 tok/s.
+- **Why:** n-gram already drafts the repetitive text at 99% acceptance. That leaves the draft the
+  prose, where a 2-row check costs about 1.6 single steps ([N2](#n-gram-drafting-on-agent-style-output-n2-measurement))
+  and each draft about 3.6 ms more. Checks of 3 or more rows leave the per-layer expert windows.
+  The draft also adds about 2 GB of footprint, taken from the file cache Flash Next streams
+  experts through, and changes output on more prompts than n-gram does.
+- The +1.3% comes from two tasks; the other six were within −2.5% to +0.5%, inside one round's
+  noise (no drafting itself moved 5–9% between rounds). It does not pay for the memory or the
+  output changes.
+
+Not tested: the full Flash Next (not on this Mac; it may accept more), sampling, long contexts,
+more rounds of the chained variants.
+Scripts and results: `/Volumes/Data/moeshift-scratch/fn-dspark/` (`convert.py`, `mkcfg.py`,
+`run.sh`, `summ.py`, `out/`).
+
+## Inkling prefill reads through the file cache (uncommitted)
+
+**Problem.** Inkling's prompts read its experts from the internal SSD in every prefill batch: a
+125k-token prompt read 123 GB, a 1k prompt 17.8 GB (2026-12-02, the app profile through the router),
+where the [long-context baseline](#inkling-long-context-baseline-uncommitted-build) read at most
+0.3 GB. Since [T1](#configurable-caps-t1) the worker sets `LLAMA_MOE_F_NOCACHE=auto`: prefill reads
+bypass the file cache so that they do not push out the experts decode keeps there. A bypassing read
+still uses pages already cached but adds none. In the baseline Inkling's experts happened to be
+cached; once they had left the cache (the disk counters show a restart in between), prefill never
+brought them back, and decode, which reads through the cache, only some.
+
+**Change** (`tools/server/server-les.cpp`): when the expert files fit in a third of physical memory,
+the worker sets `LLAMA_MOE_F_NOCACHE=0` instead, so prefill reads go through the file cache too, and
+logs "experts (N MiB) fit in the file cache". On this Mac (36 GB, limit 12 GB) that is Inkling
+(8.9 GB of experts). Flash Next (42.9 GB), Flash Next Coder (25.1 GB) and Qwen3.6 (29.2 GB) keep
+`auto`. A third leaves room for the worker (7.5–12 GB for Inkling up to 125k tokens) and the
+system. No configuration changes; the router still rejects `LLAMA_MOE_F_NOCACHE` in a profile.
+
+**Cold cache.** To start from experts not in the cache without `purge`, the experts were copied to
+`/Volumes/Data` with `F_NOCACHE` on both ends (`coldcopy.py`), a fresh copy for each build. The
+app profile at 3,072-token batches, one router per build, these requests in order (greedy, effort
+`none`, 256 tokens); reads from the external drive:
+
+| Request | Previous build: prompt, read | This build: prompt, read |
+|---|---:|---:|
+| 1k tokens | 36.5 s, 17.9 GB | 23.3 s, 9.0 GB (every expert once) |
+| 12k tokens | 27.8 s, 4.7 GB | 16.4 s, 0.1 GB |
+| 12k tokens again | 22.1 s, 2.4 GB | 15.8 s, 0.0 GB |
+| 1k tokens again | 2.9 s, 0.5 GB | 1.7 s, 0.0 GB |
+
+The first request is slow for both because it loads the model as well. All four responses were
+byte-identical between the builds. On the internal SSD with the previous build, loading the
+experts into the cache by hand (`cat`) gave the same effect: 1k tokens 3.4 → 1.9 s, 12k 18.7 →
+16.2 s, 32k 53.2 → 49.9 s, with SSD reads of 42, 4 and 18 MB instead of 17.8, 15.1 and 32.0 GB.
+The worker's peak footprint is unchanged (7.5 GB after 1k tokens); the cached experts are file
+cache, which macOS reclaims under memory pressure. No swap in any run.
+
+**Other models.** Flash Next Coder (app config, a 3.5k-token prompt and a coding prompt, greedy)
+gave byte-identical responses with both builds and no "fit in the file cache" line.
+`test-moeshift-router.py` passes (14 tests) on both builds. Flash Next and Qwen3.6 were not run
+(not prepared on this Mac); their experts exceed the limit, so they take the previous path.
+
+Not tested: a real restart, and the apps, whose bundled engines predate this change.
+Scripts and results: `/Volumes/Data/moeshift-scratch/ink-cache/` (`coldcopy.py`, `seq.sh`, `out/`).
+
+## Larger prompt batches for Inkling (tried, not adopted)
+
+The other profiles use `prefill-max-tokens: 6144`; Inkling's uses 3072. Every Inkling prefill batch
+reads every expert, so fewer batches should read less. With the [cache change
+above](#inkling-prefill-reads-through-the-file-cache-uncommitted), the app profile through the
+router (two checkpoints), one fresh router per prompt, the [long-context
+baseline's](#inkling-long-context-baseline-uncommitted-build) prompts plus 4.5k, 6k and 12k, 256
+tokens at effort `none`, greedy. Experts loaded into the file cache once before; two rounds, the
+batch sizes interleaved and their order swapped in round 2. Ranges over both rounds; SSD: internal
+reads per run (each run starts a router, which loads the model, the draft and the vision encoder):
+
+| Prompt | Prompt time, 3072 / 6144 | Peak footprint, 3072 / 6144 | System-wide rise, 3072 / 6144 | SSD read, 3072 / 6144 |
+|---:|---:|---:|---:|---:|
+| 1,057 | 1.9–2.0 / 2.1–2.5 s | 7.3 / 7.5 GB | +11.0–13.5 / +18.0–18.2 GB | 3.0–3.4 / 5.0–8.3 GB |
+| 4,557 | 6.4 / 5.9–6.4 s | 7.6 / 8.0 GB | +11.4–12.8 / +11.6–17.3 GB | 0.0–0.3 / 2.3–6.0 GB |
+| 6,046 | 7.7–7.8 / 7.7–8.2 s | 7.6 / 8.1 GB | +12.1–12.8 / +17.4–18.2 GB | 0.0–0.3 / 2.4–6.0 GB |
+| 8,015 | 10.7–10.8 / 10.5–11.2 s | 7.8 / 8.1 GB | +9.4–11.3 / +18.4–18.5 GB | 0.0–0.3 / 2.3–5.9 GB |
+| 12,075 | 15.9–16.0 / 15.5–16.0 s | 7.8 / 8.3 GB | +9.8–11.3 / +18.0–18.2 GB | 0.0–0.3 / 2.6–6.1 GB |
+| 16,038 | 22.2–22.4 / 21.2–21.7 s | 7.8 / 8.3 GB | +11.9 / +17.3–18.2 GB | 0.0–0.4 / 2.7–6.0 GB |
+| 32,282 | 48.5–48.7 / 47.0–47.5 s | 8.1 / 8.8 GB | +9.4–11.1 / +16.0–18.6 GB | 0.4–1.9 / 2.8–6.1 GB |
+| 64,126 | 115.4–115.5 / 112.1–113.1 s | 8.8 / 11.8 GB | +11.5–11.6 / +16.1 GB | 0.1–0.4 / 2.9–11.4 GB |
+| 125,398 | 301.2–302.3 / 297.6–301.0 s | 11.7 / 17.1 GB | +15.4–16.2 / +19.0–23.5 GB | 0.1–1.4 / 27.5–47.1 GB |
+
+- **Speed:** at most 2–4% faster (16k–64k), the same at 4.5k–12k and 125k, slower at 1k.
+- **Memory:** 0.2–5.4 GB more footprint and about 6 GB more system-wide. That pushes experts and
+  model files out of the file cache: every 6144 run read 2.3–8.3 GB from the SSD and the 125k runs
+  27.5–47.1 GB, against almost nothing at 3072. No swap in any run.
+- **Output:** every prompt longer than one 3,072-token batch gave a different answer at 6144 (both
+  rounds), while the two 3072 rounds were byte-identical on all 9 prompts, as were all four runs of
+  the 1k prompt. Different batch boundaries round differently.
+- **Cold cache:** the same comparison on the build before the cache change (round 1, experts not
+  cached) gave 6144 a 6–10% shorter prompt at 4.5k–12k (6.9 against 7.7 s at 4.5k, 17.5 against
+  18.7 s at 12k): fewer batches meant fewer rereads from the SSD. The cache change removes most of
+  that gain.
+
+Kept at 3072: the speed gain does not pay for the memory, the SSD reads or the changed output.
+Not tested: 4096 or 4608, a quality comparison of the changed output, image prompts.
+Scripts and results: `/Volumes/Data/moeshift-scratch/ink-pmt/` (`all.sh` cold, `all2.sh` cached,
+`run.sh`, `build_prompt.py`, `out/`).
+
+## Stop during a prompt (uncommitted)
+
+**Problem.** Stop in the web chat closes the request. Through the router, a request stopped while
+the worker was still processing its prompt kept the worker busy until the whole prompt was done, so
+the next message waited for it (up to minutes at long contexts). Stops during generation took effect
+at once. The router's proxy (`server_http_proxy`) noticed the closed client within 500 ms and
+stopped waiting, but its own connection to the worker stayed open, waiting for the first byte.
+The worker therefore saw the cancellation only when it sent its first token. A worker run directly
+noticed within about a second.
+
+**Change** (`tools/server/server-models.cpp`): when the proxy sees its request cancelled, it also
+closes the connection to the destination (`httplib::ClientImpl::stop()`, the client's thread-safe
+way to interrupt a request in flight). The worker then cancels the task at its next poll (1 s) and
+stops after the prompt batch in progress.
+
+**Measured** with the Inkling app profile through the router (`stoptest.py`): a streamed request is
+closed by the client, as the browser's Stop does, and a short request (0.5 s of its own work) sent at
+once; the delay is its wait before starting. A different 12k-token prompt each time (not cached),
+two rounds:
+
+| Stop | Previous build | This build |
+|---|---:|---:|
+| 2 s into a 12k-token prompt | 14.4–14.7 s | **1.9 s** |
+| 6 s in | 10.4–10.7 s | **1.8–2.0 s** |
+| 11 s in (near the last batch) | 5.5–5.6 s | 4.8–4.9 s |
+| During generation, after 50 tokens | 0.12–0.13 s | 0.08–0.13 s |
+
+What remains is the worker's poll and the rest of the prompt batch in progress (3,072 tokens, about
+4 s); at 11 s the cancellation arrived just after a batch had started. Stopping inside a batch would
+need Inkling's convolution state rolled back over a whole batch, which it supports only for a few
+tokens, so the cached prompt would be lost: not done.
+
+**Checks.** The same prompt sent again after a Stop at 6 s and at 11 s reused the batches already
+processed (6,144 and 9,007 cached tokens) and gave the same answer as a fresh worker. A normal
+request, streamed and not, gave the same output as the previous build, and so did Flash Next
+Coder's coding prompt. `test-moeshift-router.py` passes (14 tests).
+Not tested: Stop with images, the web chat in a browser, the CORS proxy (it uses the same class).
+Scripts and results: `/Volumes/Data/moeshift-scratch/ink-stop/` (`stoptest.py`, `resend.py`, logs).
+
+## Smaller context checkpoints for Inkling (uncommitted)
+
+**Problem.** The RAM prompt cache (`cache-ram` 4,096 MiB) kept a single long Inkling chat. Each
+saved conversation holds its state (about 0.02 MiB per token) and its two context checkpoints, and
+each checkpoint was 354 MiB: 8k / 16k / 32k / 64k-token chats took 1,226 / 1,391 / 1,724 / 2,378
+MiB. With a 64k and a 32k chat and a short one in between, saving the second long chat evicted the
+first, and returning to it reprocessed all 64k tokens (about 2 minutes). The cache did keep to its
+limit after every save, and an entry at the 131,072-token limit (about 3.7 GB) stays under it, so
+the "one entry over the limit" case of the backlog does not arise with this profile.
+
+**Cause.** A checkpoint holds the sliding-window cache, which has room for the window (1,024) and a
+prompt batch (3,072): 4,096 cells. A checkpoint is restored at its last position and continued from
+there, and the window hides all but the last 1,024 of those cells from every later position, as
+`find_slot` already assumes when it reuses such cells.
+
+**Change** (`src/llama-kv-cache.cpp`, `llama_kv_cache::state_write`): a partial state of one
+sequence (`LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY`, what checkpoints save) of a sliding-window cache
+leaves out the cells the window hides from its last position (`is_masked_swa(cell, pos_max)`).
+The cells a query at the last position sees are kept, so the generic restore path, which evaluates
+that position again, also has its window. Full saves and caches without a window (Flash Next,
+Flash Next Coder, Qwen3.6's target) are unchanged; Inkling's and the DSpark drafts' windows are
+trimmed. A checkpoint is now 96.7 MiB instead of 353.7 MiB.
+
+**Memory and switching.** The app profile through the router, a 64k chat (A), a 32k chat (B), a short
+one, then a follow-up in each (`switch.py`, `sw.sh`); worker footprint and system-wide rise sampled
+every 200 ms:
+
+| | Previous build | This build |
+|---|---:|---:|
+| Follow-up in A (64k) | 116.9–120.6 s, all reprocessed | **1.2 s**, 64,125 cached |
+| Follow-up in B / in the short chat | 1.3–1.4 / 0.9 s | 1.2 / 0.9 s |
+| Saved A, B and the short chat | A evicted | 1,865 + 1,211 + 7 MiB, all kept |
+| Peak worker footprint | 13.30 GB | **11.31 GB** |
+| Peak system-wide rise | 15.38 GB | **12.58 GB** |
+
+No swap. The previous build's peak includes the second processing of A.
+
+**Output.** Nine chat actions through the router with the app profile (`scenarios.py`: the two long
+chats, switching back to each, a chat with thinking on and its follow-up, editing the latest message,
+Stop and resend, and returning to the 64k chat after the others), greedy: eight replies byte-identical
+between the builds, with the same tokens processed and cached. Editing the latest message differed.
+Both builds restore the same checkpoint there and process the same 10 tokens, but the restored
+window now holds 1,024 cells instead of 4,096, so attention adds the same values in a different
+arrangement. A restore was not identical to processing the prompt from scratch before either. With
+drafting off, log-probabilities of the chosen tokens of that edit (300 tokens, thinking on):
+
+| Compared | Same tokens until | Mean / max difference of the chosen token's log-probability |
+|---|---:|---|
+| Previous build: restore against processing from scratch | 120 | 0.012 / 0.150 |
+| This build: restore against processing from scratch | 71 | 0.017 / 0.177 |
+| Previous against this build, both restoring | 71 | 0.017 / 0.232 |
+| Previous against this build, both from scratch | all 300 | 0 |
+
+The trimmed restore is as far from processing from scratch as the previous restore was; a missing
+part of the window would differ from the first token on, far more. Prompts processed without a restore
+are unchanged. Flash Next Coder gave byte-identical replies (a 3.5k prompt and the coding prompt), and
+`test-moeshift-router.py` passes (14 tests).
+
+Not tested: Qwen3.6 with its DSpark draft (not on this Mac; its draft's checkpoints are trimmed to the
+draft's 2,048-token window, which can change only drafting, not greedy output), images in restored
+chats, more than one sample of the edit.
+Scripts and results: `/Volumes/Data/moeshift-scratch/ink-ram/` (`convs.py`, `switch.py`, `sw.sh`,
+`scenarios.py`, `runsc.sh`, `editlp.py`, logs and outputs).
+
+## Adaptive draft length for Inkling (uncommitted)
+
+The Inkling profile drafts up to 2 tokens with DSpark (gate 0.6). Against 1-token drafts that is
+faster on code and files and slower on prose. Measured at the apps' sampling (the GGUF's defaults,
+temperature 1.0, top-k 50) on the 8 generation tasks and 6 everyday chat prompts at effort `medium`
+(the VPN, recipe, headache, IRA, Lisbon and code-explanation prompts of the
+[comparison with Flash Next Coder](inkling_vs_coder.md)), three interleaved rounds, the app profile
+with only `spec-draft-n-max` changed:
+
+| Task group | 2 tokens against 1 | Drafts accepted, 1-token profile (incl. n-gram) |
+|---|---:|---:|
+| config, whole-file, rewrite-fn, explain-quote | +10.7% to +24.7% | 78–89% |
+| edit-call, edit-think, chat-explain-code | +5.3% to +6.4% | 77–92% |
+| story, summary and five chats | −1.6% to −4.4% | 62–71% |
+
+Every task that 2 tokens sped up had at least 77% of its drafts accepted, every one they slowed at
+most 71%.
+
+**Change** (`common/speculative.cpp`, the DSpark/DFlash drafter): with `LLAMA_SPEC_ADAPT_MIN`
+(worker environment, a profile `env` key), the drafter keeps a moving average (over about 32 drafts)
+of how often the target accepted the first token of its drafts, which every draft shows whatever its
+length, and drafts more than one token only while that average is at least the setting. A shorter
+draft also decodes a shorter block: truncating only the draft, as first tried, gave the same draft
+counts and acceptance as the 1-token profile but no speed, because the draft's extra block position
+(a full 201,024-token row, its probability computed on the CPU) costs about as much as the wider check
+saves. The Inkling profile sets 0.75; other profiles set nothing and draft as before. The router
+accepts the key.
+
+**Result**, two interleaved rounds, the same 14 tasks, against the profile before (2 tokens):
+
+| | 1 token | Adaptive, 0.75 (profile) | Adaptive, 0.85 |
+|---|---:|---:|---:|
+| Prose and chat (7 tasks) | +1.8% | **+2.1%** | +2.7% |
+| Code and edits (7 tasks) | −5.6% | **+1.0%** | −1.0% |
+| All 14 | −1.9% | **+1.6%** | +0.9% |
+
+At 0.75 the prose tasks drafted like the 1-token profile (0.43–0.49 drafted tokens per generated
+token against 0.51–0.69), and config and whole-file kept 2-token drafts. At this sampling the code
+tasks vary by up to ±10% between runs, so the code row shows no large loss rather than a gain; the
+prose tasks vary by 1–2%. A first sweep with the shorter draft but the full block: 0.65, 0.75 and
+0.85 were 1.1–2.0% slower than the profile before on prose.
+
+**Same output** when greedy: the 8 tasks gave byte-identical text with the setting and without it
+(drafting changes which checks run, and Inkling's 2- and 3-row checks are exact), at the same speed
+(−1.2% to +2.4%, one run). Router tests pass (14). Without a DSpark draft (n-gram only, as the apps run
+until the draft is downloaded) the setting has no effect. No other profile has a DSpark draft except
+Qwen3.6, which does not set it.
+
+Not tested: Qwen3.6 with the setting, thresholds between 0.75 and 0.85 or windows other than 32,
+agent workloads, long contexts.
+Scripts and results: `/Volumes/Data/moeshift-scratch/ink-ds/run/` (`mix.sh`, `run.sh`, `req-mix/`,
+`cfg-d1.json`, `cfg-d2.json`, `cfg-a*.json`, `out/*-{1,2,3,s1,s2,b1,b2,g1}-tasks/`).
 
 ## Not tested
 

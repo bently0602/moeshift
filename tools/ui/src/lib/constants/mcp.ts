@@ -36,6 +36,12 @@ export const DEFAULT_MCP_CONFIG = {
 
 export const MCP_SERVER_ID_PREFIX = 'LlamaUI-MCP-Server';
 
+export const EXA_SEARCH_TOOL = 'web_search_exa';
+export const EXA_SEARCH_ENDPOINT = `https://mcp.exa.ai/mcp?tools=${EXA_SEARCH_TOOL}`;
+
+/** Maximum time a new chat session waits for MCP connections and their initial tool lists. */
+export const MCP_CHAT_DISCOVERY_WAIT_MS = 1_000;
+
 export const MCP_RECONNECT_INITIAL_DELAY = 1000;
 export const MCP_RECONNECT_BACKOFF_MULTIPLIER = 2;
 export const MCP_RECONNECT_MAX_DELAY = 30000;

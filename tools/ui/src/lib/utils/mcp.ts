@@ -10,6 +10,7 @@ import {
 } from '$lib/enums';
 import {
 	DEFAULT_MCP_CONFIG,
+	EXA_SEARCH_TOOL,
 	MCP_SERVER_ID_PREFIX,
 	IMAGE_FILE_EXTENSION_REGEX,
 	CODE_FILE_EXTENSION_REGEX,
@@ -33,6 +34,20 @@ import {
 } from '@lucide/svelte';
 import type { Component } from 'svelte';
 import type { MimeTypeUnion } from '$lib/types/common';
+
+export function isExaSearchEndpoint(value: string): boolean {
+	try {
+		const url = new URL(value);
+		const tools = url.searchParams.get('tools');
+		return (
+			url.origin === 'https://mcp.exa.ai' &&
+			url.pathname.replace(/\/$/, '') === '/mcp' &&
+			(!tools || tools.split(',').includes(EXA_SEARCH_TOOL))
+		);
+	} catch {
+		return false;
+	}
+}
 
 /**
  * Detects the MCP transport type from a URL.

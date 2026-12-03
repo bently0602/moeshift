@@ -306,61 +306,98 @@ static int ggml_metal_op_inkling_fusion(ggml_metal_op_t ctx, int idx) {
     return span;
 }
 
-// One token of an Inkling short convolution, kept together by ggml_graph_optimize: CONCAT of the three
-// past inputs and the new one, CPY of the last three into the cache, SSM_CONV, residual ADD and SCALE,
-// in one kernel (kernel_inkling_conv_f32) with the same arithmetic. Returns the nodes encoded, or 0 to
-// encode them one by one.
+// 1-4 tokens of an Inkling short convolution, kept together by ggml_graph_optimize: CONCAT of the three
+// past inputs and the new ones, one CPY per rollback plane of the cache (plane k: the 3 inputs before the
+// last k tokens), SSM_CONV, residual ADD and SCALE, in one kernel (kernel_inkling_conv_f32) with the same
+// arithmetic. Returns the nodes encoded, or 0 to encode them one by one.
 static int ggml_metal_op_inkling_conv(ggml_metal_op_t ctx, int idx) {
-    if (idx + 4 >= ctx->n_nodes()) {
+    constexpr int max_tokens = 4;
+    constexpr int max_planes = 4;
+    ggml_tensor * x = ctx->node(idx);
+    if (x->op != GGML_OP_CONCAT) {
         return 0;
     }
-    ggml_tensor * x   = ctx->node(idx);
-    ggml_tensor * cpy = ctx->node(idx + 1);
-    ggml_tensor * ssm = ctx->node(idx + 2);
-    ggml_tensor * add = ctx->node(idx + 3);
-    ggml_tensor * out = ctx->node(idx + 4);
-    if (x->op != GGML_OP_CONCAT || cpy->op != GGML_OP_CPY || ssm->op != GGML_OP_SSM_CONV ||
-            add->op != GGML_OP_ADD || out->op != GGML_OP_SCALE) {
+    // the copies into the cache's planes follow the CONCAT
+    ggml_tensor * cpys[max_planes] = {};
+    int n_planes = 0;
+    while (idx + 1 + n_planes < ctx->n_nodes() && n_planes < max_planes) {
+        ggml_tensor * t = ctx->node(idx + 1 + n_planes);
+        if (t->op != GGML_OP_CPY || t->src[0]->view_src != x) {
+            break;
+        }
+        cpys[n_planes++] = t;
+    }
+    if (n_planes == 0 || idx + n_planes + 3 >= ctx->n_nodes()) {
+        return 0;
+    }
+    ggml_tensor * ssm = ctx->node(idx + n_planes + 1);
+    ggml_tensor * add = ctx->node(idx + n_planes + 2);
+    ggml_tensor * out = ctx->node(idx + n_planes + 3);
+    if (ssm->op != GGML_OP_SSM_CONV || add->op != GGML_OP_ADD || out->op != GGML_OP_SCALE) {
         return 0;
     }
     const ggml_tensor * past  = x->src[0];
     const ggml_tensor * cur   = x->src[1];
-    const ggml_tensor * tail  = cpy->src[0];
-    const ggml_tensor * state = cpy->src[1];
     const ggml_tensor * w     = ssm->src[1];
     const int64_t n_channels  = x->ne[1];
+    const int64_t n_tokens    = cur ? cur->ne[0] : 0;
     const auto is_conv = [&](const ggml_tensor * t) { return t == ssm || (t->view_src == ssm && t->view_offs == 0); };
     const ggml_tensor * res = is_conv(add->src[1]) ? add->src[0] : is_conv(add->src[0]) ? add->src[1] : nullptr;
     const auto f32 = [](const ggml_tensor * t) { return t && t->type == GGML_TYPE_F32; };
-    if (ggml_get_op_params_i32(x, 0) != 0 || !f32(x) || x->ne[0] != 4 || x->ne[2] != 1 || x->ne[3] != 1 ||
+    // a single token writes plane 0 only; several write planes 0..n_rs_seq (at most one per token, plus 0)
+    if (n_tokens < 1 || n_tokens > max_tokens || n_planes > (n_tokens > 1 ? n_tokens + 1 : 1) ||
+            ggml_get_op_params_i32(x, 0) != 0 || !f32(x) || x->ne[0] != 3 + n_tokens || x->ne[2] != 1 || x->ne[3] != 1 ||
             !f32(past) || past->ne[0] != 3 || past->ne[1] != n_channels ||
-            !f32(cur) || cur->ne[0] != 1 || cur->ne[1] != n_channels ||
-            !f32(cpy) || tail->view_src != x || tail->view_offs != x->nb[0] || tail->ne[0] != 3 || tail->ne[1] != n_channels ||
-            tail->nb[1] != x->nb[1] || !f32(state) || !ggml_is_contiguous(state) || ggml_nelements(state) != 3*n_channels ||
+            !f32(cur) || cur->ne[1] != n_channels ||
             ssm->src[0] != x || !f32(w) || w->ne[0] != 4 || w->ne[1] != n_channels || w->nb[0] != sizeof(float) ||
-            !f32(ssm) || ssm->ne[0] != n_channels ||
-            !f32(res) || res->ne[0] != n_channels || ggml_nelements(res) != n_channels ||
-            out->src[0] != add || !f32(out) || !ggml_is_contiguous(out) || ggml_nelements(out) != n_channels ||
-            ggml_get_op_params_f32(out, 1) != 0.0f || n_channels > INT32_MAX) {
+            !f32(ssm) || ssm->ne[0] != n_channels || ssm->ne[1] != n_tokens ||
+            !f32(res) || res->ne[0] != n_channels || ggml_nelements(res) != n_channels*n_tokens ||
+            (n_tokens > 1 && res->ne[1] != n_tokens) ||
+            out->src[0] != add || !f32(out) || !ggml_is_contiguous(out) || ggml_nelements(out) != n_channels*n_tokens ||
+            out->ne[0] != n_channels || ggml_get_op_params_f32(out, 1) != 0.0f || n_channels > INT32_MAX) {
         return 0;
     }
-    // the intermediates are read by nothing else (the CONCAT by the tail view and the SSM_CONV)
-    if (ctx->use_count(x) != 2 || ctx->use_count(ssm) != 1 || ctx->use_count(add) != 1 ||
+    for (int k = 0; k < n_planes; ++k) {
+        const ggml_tensor * tail  = cpys[k]->src[0];
+        const ggml_tensor * state = cpys[k]->src[1];
+        if (!f32(cpys[k]) || tail->view_offs != size_t(n_tokens - k)*x->nb[0] || tail->ne[0] != 3 ||
+                tail->ne[1] != n_channels || tail->nb[1] != x->nb[1] ||
+                !f32(state) || !ggml_is_contiguous(state) || ggml_nelements(state) != 3*n_channels) {
+            return 0;
+        }
+    }
+    // the intermediates are read by nothing else (the CONCAT by the tail views and the SSM_CONV)
+    if (ctx->use_count(x) != n_planes + 1 || ctx->use_count(ssm) != 1 || ctx->use_count(add) != 1 ||
             ((x->flags | ssm->flags | add->flags) & GGML_TENSOR_FLAG_OUTPUT)) {
         return 0;
     }
     // each thread reads its channel before writing it; anything else sharing memory is left unfused
-    // the new input is a transposed view of the residual: sharing memory with the output is fine when
-    // channel c sits at the same address in both
-    const bool cur_in_place = out->data == cur->data && cur->nb[1] == sizeof(float);
+    // the new inputs are a transposed view of the residual: sharing memory with the output is fine when
+    // each channel and token sits at the same address in both
+    const bool cur_in_place = out->data == cur->data && cur->nb[1] == sizeof(float) &&
+        (n_tokens == 1 || cur->nb[0] == out->nb[1]);
     if (ggml_metal_op_clobbers(out, res) || ggml_metal_op_overlap(out, past) ||
-            (ggml_metal_op_overlap(out, cur) && !cur_in_place) ||
-            ggml_metal_op_overlap(out, w) || ggml_metal_op_overlap(out, state) || ggml_metal_op_overlap(state, past) ||
-            ggml_metal_op_overlap(state, cur) || ggml_metal_op_overlap(state, res) || ggml_metal_op_overlap(state, w)) {
+            (ggml_metal_op_overlap(out, cur) && !cur_in_place) || ggml_metal_op_overlap(out, w)) {
         return 0;
     }
+    for (int k = 0; k < n_planes; ++k) {
+        const ggml_tensor * state = cpys[k]->src[1];
+        if (ggml_metal_op_overlap(out, state) || ggml_metal_op_overlap(state, past) || ggml_metal_op_overlap(state, cur) ||
+                ggml_metal_op_overlap(state, res) || ggml_metal_op_overlap(state, w)) {
+            return 0;
+        }
+        for (int j = 0; j < k; ++j) {
+            if (ggml_metal_op_overlap(state, cpys[j]->src[1])) {
+                return 0;
+            }
+        }
+    }
 
-    const char * name = "kernel_inkling_conv_f32";
+    // one token: the original kernel; 2-4: one compiled per token count
+    char name[64] = "kernel_inkling_conv_f32";
+    if (n_tokens > 1) {
+        snprintf(name, sizeof(name), "kernel_inkling_conv_f32_%d", int(n_tokens));
+    }
     auto pipeline = ggml_metal_library_get_pipeline(ctx->lib, name);
     if (!pipeline.pipeline) {
         pipeline = ggml_metal_library_compile_pipeline(ctx->lib, name, name, nullptr);
@@ -369,7 +406,8 @@ static int ggml_metal_op_inkling_conv(ggml_metal_op_t ctx, int idx) {
         return 0;
     }
 
-    for (int i = 0; i < 5; ++i) {
+    const int n_fused = n_planes + 4;
+    for (int i = 0; i < n_fused; ++i) {
         if (!ggml_metal_op_concurrency_check(ctx, ctx->node(idx + i))) {
             ggml_metal_op_concurrency_reset(ctx);
             break;
@@ -377,33 +415,45 @@ static int ggml_metal_op_inkling_conv(ggml_metal_op_t ctx, int idx) {
     }
     ggml_metal_kargs_inkling_conv args = {
         /*.n_channels =*/ int32_t(n_channels),
+        /*.n_tokens   =*/ int32_t(n_tokens),
+        /*.n_planes   =*/ n_planes,
         /*.past_nb0   =*/ past->nb[0],
         /*.past_nb1   =*/ past->nb[1],
+        /*.cur_nb0    =*/ cur->nb[0],
         /*.cur_nb1    =*/ cur->nb[1],
         /*.w_nb1      =*/ w->nb[1],
         /*.res_nb0    =*/ res->nb[0],
+        /*.res_nb1    =*/ res->nb[1],
         /*.scale      =*/ ggml_get_op_params_f32(out, 0),
         /*.bias       =*/ ggml_get_op_params_f32(out, 1),
     };
     ggml_metal_encoder_set_pipeline(ctx->enc, pipeline);
     ggml_metal_encoder_set_bytes(ctx->enc, &args, sizeof(args), 0);
-    ggml_metal_encoder_set_buffer(ctx->enc, ggml_metal_get_buffer_id(past),  1);
-    ggml_metal_encoder_set_buffer(ctx->enc, ggml_metal_get_buffer_id(cur),   2);
-    ggml_metal_encoder_set_buffer(ctx->enc, ggml_metal_get_buffer_id(w),     3);
-    ggml_metal_encoder_set_buffer(ctx->enc, ggml_metal_get_buffer_id(res),   4);
-    ggml_metal_encoder_set_buffer(ctx->enc, ggml_metal_get_buffer_id(state), 5);
-    ggml_metal_encoder_set_buffer(ctx->enc, ggml_metal_get_buffer_id(out),   6);
+    ggml_metal_encoder_set_buffer(ctx->enc, ggml_metal_get_buffer_id(past), 1);
+    ggml_metal_encoder_set_buffer(ctx->enc, ggml_metal_get_buffer_id(cur),  2);
+    ggml_metal_encoder_set_buffer(ctx->enc, ggml_metal_get_buffer_id(w),    3);
+    ggml_metal_encoder_set_buffer(ctx->enc, ggml_metal_get_buffer_id(res),  4);
+    if (n_tokens == 1) {
+        ggml_metal_encoder_set_buffer(ctx->enc, ggml_metal_get_buffer_id(cpys[0]->src[1]), 5);
+        ggml_metal_encoder_set_buffer(ctx->enc, ggml_metal_get_buffer_id(out), 6);
+    } else {
+        ggml_metal_encoder_set_buffer(ctx->enc, ggml_metal_get_buffer_id(out), 5);
+        for (int k = 0; k < max_planes; ++k) {
+            // unused planes are bound to plane 0 and not written
+            ggml_metal_encoder_set_buffer(ctx->enc, ggml_metal_get_buffer_id(cpys[k < n_planes ? k : 0]->src[1]), 6 + k);
+        }
+    }
     const int nth = std::min(256, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
     ggml_metal_encoder_dispatch_threadgroups(ctx->enc, (int(n_channels) + nth - 1)/nth, 1, 1, nth, 1, 1);
-    for (int i = 0; i < 5; ++i) {
+    for (int i = 0; i < n_fused; ++i) {
         if (!ggml_metal_op_concurrency_add(ctx, ctx->node(idx + i))) {
             ggml_metal_op_concurrency_reset(ctx);
         }
     }
     if (ctx->debug_fusion > 0) {
-        GGML_LOG_INFO("%s: %s\n", __func__, name);
+        GGML_LOG_INFO("%s: %s (%d tokens, %d planes)\n", __func__, name, int(n_tokens), n_planes);
     }
-    return 5;
+    return n_fused;
 }
 
 // Inkling's loop control tail, kept together by ggml_graph_optimize: TANH, MUL, SUB, TANH, MUL, ADD

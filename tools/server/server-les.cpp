@@ -23,8 +23,33 @@
 #include <filesystem>
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
+#include <sys/sysctl.h>
 #endif
 #include <thread>
+
+// Bytes of the expert files in `dir` when they fit in a third of physical memory, else 0. Such
+// experts (Inkling 2 Mini's 8.9 GB on 36 GB) stay in the file cache next to the worker; larger
+// ones (Flash Next, Flash Next Coder, Qwen3.6) would push each other out of it.
+static uint64_t les_experts_fit_file_cache(const std::string & dir) {
+#ifdef __APPLE__
+    uint64_t memory = 0;
+    size_t size = sizeof(memory);
+    if (sysctlbyname("hw.memsize", &memory, &size, nullptr, 0) != 0 || memory == 0) {
+        return 0;
+    }
+    std::error_code error;
+    uint64_t total = 0;
+    for (std::filesystem::directory_iterator it(dir, error), end; !error && it != end; it.increment(error)) {
+        if (it->is_regular_file(error)) {
+            total += it->file_size(error);
+        }
+    }
+    return !error && total > 0 && total <= memory / 3 ? total : 0;
+#else
+    (void) dir;
+    return 0;
+#endif
+}
 
 // The router owns the worker, including its Metal queues, even after SIGKILL.
 class worker_parent_guard {
@@ -132,7 +157,7 @@ int main(int argc, char ** argv) {
     for (int i = 1; i < argc; ++i) {
         const std::string option(argv[i]);
         if (option.size() <= 2 || option.substr(0, 2) != "--" ||
-            (!moeshift_model_options.count(option.substr(2)) && option != "--host" && option != "--port")) {
+            (!moeshift_model_options.count(option.substr(2)) && option != "--host" && option != "--port" && option != "--ui-config")) {
             std::cerr << "moeshift: Unsupported worker option: " << option << "\n";
             return 1;
         }
@@ -154,10 +179,18 @@ int main(int argc, char ** argv) {
     // LES always serves one inference at a time. Expert reads during decode go through the file
     // cache, which serves most decode misses; prefill reads bypass it, because a prefill reads every
     // expert once and would otherwise replace the experts decode keeps cached, which the next
-    // prefill also hits.
+    // prefill also hits. Experts that fit in the file cache whole are read through it in prefill
+    // too: a bypassing read uses pages already cached but never adds any, so once evicted (after a
+    // restart, for example) those experts would be read from the SSD again in every prefill batch.
     params.n_parallel = 1;
     params.hostname = "127.0.0.1";
-    setenv("LLAMA_MOE_F_NOCACHE", "auto", 1);
+    if (const uint64_t cached = les_experts_fit_file_cache(params.moe_experts)) {
+        setenv("LLAMA_MOE_F_NOCACHE", "0", 1);
+        std::cerr << "moeshift: experts (" << cached / (1024 * 1024) << " MiB) fit in the file cache; "
+                     "prefill reads go through it\n";
+    } else {
+        setenv("LLAMA_MOE_F_NOCACHE", "auto", 1);
+    }
 
     // A speculative check of n drafted tokens is one decode step of n + 1 rows. Wider steps would
     // leave the decode phase, so drafts are capped to the decode rows the expert windows allow.
@@ -263,7 +296,7 @@ int main(int argc, char ** argv) {
             tools.setup(params.server_tools);
             const auto tools_route = [&](server_http_context::handler_t handler) {
                 return with_errors([&, handler = std::move(handler)](const server_http_req & req) -> server_http_res_ptr {
-                    if (!les_tools_request_allowed(req.headers, false)) {
+                    if (!les_tools_request_allowed(req.headers, false, false)) {
                         auto res = std::make_unique<server_http_res>();
                         res->status = 403;
                         res->data = json{{"error", format_error_response("Tools can only be called from the web chat", ERROR_TYPE_PERMISSION)}}.dump();

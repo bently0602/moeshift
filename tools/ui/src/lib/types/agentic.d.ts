@@ -8,6 +8,7 @@ import type {
 } from './api';
 import type { ChatMessageTimings, ChatMessagePromptProgress } from './chat';
 import type { DatabaseMessage, DatabaseMessageExtra, McpServerOverride } from './database';
+import type { OpenAIToolDefinition } from './mcp';
 
 /**
  * Agentic orchestration configuration.
@@ -147,6 +148,8 @@ export interface AgenticFlowParams {
 export interface AgenticFlowResult {
 	handled: boolean;
 	error?: Error;
+	/** The transcript and tool definitions after a successful final reply. */
+	completed?: { messages: ApiChatMessageData[]; tools: OpenAIToolDefinition[] };
 }
 
 /**

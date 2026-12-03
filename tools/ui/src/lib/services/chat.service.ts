@@ -5,7 +5,6 @@ import {
 	ATTACHMENT_LABEL_PDF_FILE,
 	ATTACHMENT_LABEL_MCP_PROMPT,
 	ATTACHMENT_LABEL_MCP_RESOURCE,
-	LEGACY_AGENTIC_REGEX,
 	SETTINGS_KEYS
 } from '$lib/constants';
 import {
@@ -125,7 +124,90 @@ export class ChatService {
 			onReasoningChunk,
 			onToolCallChunk,
 			onModel,
-			onTimings,
+			onTimings
+		} = options;
+		const requestBody = await ChatService.buildCompletionRequest(messages, options);
+
+		try {
+			const response = await ChatService.postCompletion(requestBody, signal);
+
+			if (!response.ok) {
+				const error = await ChatService.parseErrorResponse(response);
+
+				if (onError) {
+					onError(error);
+				}
+
+				throw error;
+			}
+
+			if (stream) {
+				await ChatService.handleStreamResponse(
+					response,
+					onChunk,
+					onComplete,
+					onError,
+					onReasoningChunk,
+					onToolCallChunk,
+					onModel,
+					onTimings,
+					conversationId,
+					signal
+				);
+
+				return;
+			} else {
+				return ChatService.handleNonStreamResponse(
+					response,
+					onComplete,
+					onError,
+					onToolCallChunk,
+					onModel
+				);
+			}
+		} catch (error) {
+			if (isAbortError(error)) {
+				console.log('Chat completion request was aborted');
+				return;
+			}
+
+			let userFriendlyError: Error;
+
+			if (error instanceof Error) {
+				if (error.name === 'TypeError' && error.message.includes('fetch')) {
+					userFriendlyError = new Error(
+						'Unable to connect to server - please check if the server is running'
+					);
+					userFriendlyError.name = 'NetworkError';
+				} else if (error.message.includes('ECONNREFUSED')) {
+					userFriendlyError = new Error('Connection refused - server may be offline');
+					userFriendlyError.name = 'NetworkError';
+				} else if (error.message.includes('ETIMEDOUT')) {
+					userFriendlyError = new Error('Request timed out - the server took too long to respond');
+					userFriendlyError.name = 'TimeoutError';
+				} else {
+					userFriendlyError = error;
+				}
+			} else {
+				userFriendlyError = new Error('Unknown error occurred while sending message');
+			}
+
+			console.error('Error in sendMessage:', error);
+
+			if (onError) {
+				onError(userFriendlyError);
+			}
+
+			throw userFriendlyError;
+		}
+	}
+
+	private static async buildCompletionRequest(
+		messages: ApiChatMessageData[] | (DatabaseMessage & { extra?: DatabaseMessageExtra[] })[],
+		options: SettingsChatServiceOptions
+	): Promise<ApiChatCompletionRequest> {
+		const {
+			stream,
 			// Tools for function calling
 			tools,
 			// Generation parameters
@@ -287,83 +369,19 @@ export class ChatService {
 			}
 		}
 
-		try {
-			const response = await fetch(`./v1/chat/completions`, {
-				method: 'POST',
-				headers: getJsonHeaders(),
-				body: JSON.stringify(requestBody),
-				signal
-			});
+		return requestBody;
+	}
 
-			if (!response.ok) {
-				const error = await ChatService.parseErrorResponse(response);
-
-				if (onError) {
-					onError(error);
-				}
-
-				throw error;
-			}
-
-			if (stream) {
-				await ChatService.handleStreamResponse(
-					response,
-					onChunk,
-					onComplete,
-					onError,
-					onReasoningChunk,
-					onToolCallChunk,
-					onModel,
-					onTimings,
-					conversationId,
-					signal
-				);
-
-				return;
-			} else {
-				return ChatService.handleNonStreamResponse(
-					response,
-					onComplete,
-					onError,
-					onToolCallChunk,
-					onModel
-				);
-			}
-		} catch (error) {
-			if (isAbortError(error)) {
-				console.log('Chat completion request was aborted');
-				return;
-			}
-
-			let userFriendlyError: Error;
-
-			if (error instanceof Error) {
-				if (error.name === 'TypeError' && error.message.includes('fetch')) {
-					userFriendlyError = new Error(
-						'Unable to connect to server - please check if the server is running'
-					);
-					userFriendlyError.name = 'NetworkError';
-				} else if (error.message.includes('ECONNREFUSED')) {
-					userFriendlyError = new Error('Connection refused - server may be offline');
-					userFriendlyError.name = 'NetworkError';
-				} else if (error.message.includes('ETIMEDOUT')) {
-					userFriendlyError = new Error('Request timed out - the server took too long to respond');
-					userFriendlyError.name = 'TimeoutError';
-				} else {
-					userFriendlyError = error;
-				}
-			} else {
-				userFriendlyError = new Error('Unknown error occurred while sending message');
-			}
-
-			console.error('Error in sendMessage:', error);
-
-			if (onError) {
-				onError(userFriendlyError);
-			}
-
-			throw userFriendlyError;
-		}
+	private static postCompletion(
+		requestBody: ApiChatCompletionRequest,
+		signal?: AbortSignal
+	): Promise<Response> {
+		return fetch(`./v1/chat/completions`, {
+			method: 'POST',
+			headers: getJsonHeaders(),
+			body: JSON.stringify(requestBody),
+			signal
+		});
 	}
 
 	/**
@@ -389,79 +407,24 @@ export class ChatService {
 		}
 	}
 
-	/**
-	 * Sends a fire-and-forget request to pre-encode the conversation in the server's KV cache.
-	 * After a response completes, this re-submits the full conversation
-	 * using n_predict=0 and stream=false so the server processes the prompt without generating tokens.
-	 * This warms the cache for the next turn, making it faster.
-	 *
-	 * When excludeReasoningFromContext is true, reasoning content is stripped from the messages
-	 * to match what sendMessage would send on the next turn (avoiding cache misses).
-	 * When false, reasoning_content is preserved so the cached prompt matches the next request.
-	 *
-	 * @param messages - The full conversation including the latest assistant response
-	 * @param model - Optional model name (required in ROUTER mode)
-	 * @param excludeReasoning - Whether to strip reasoning content (should match excludeReasoningFromContext setting)
-	 * @param signal - Optional AbortSignal to cancel the pre-encode request
-	 */
+	/** Pre-fill the KV cache with the completed conversation and the same tool schemas as chat. */
 	static async preEncode(
-		messages: ApiChatMessageData[] | (DatabaseMessage & { extra?: DatabaseMessageExtra[] })[],
-		model?: string | null,
-		excludeReasoning?: boolean,
+		messages: ApiChatMessageData[],
+		options: SettingsChatServiceOptions,
 		signal?: AbortSignal
 	): Promise<void> {
-		const normalizedMessages: ApiChatMessageData[] = (
-			await Promise.all(
-				messages.map((msg) => {
-					if ('id' in msg && 'convId' in msg && 'timestamp' in msg) {
-						return ChatService.convertDbMessageToApiChatMessageData(
-							msg as DatabaseMessage & { extra?: DatabaseMessageExtra[] }
-						);
-					}
-
-					return msg as ApiChatMessageData;
-				})
-			)
-		).filter((msg: { role: ChatRole; content: string | ApiChatMessageContentPart[] }) => {
-			if (msg.role === MessageRole.SYSTEM) {
-				const content = typeof msg.content === 'string' ? msg.content : '';
-
-				return content.trim().length > 0;
-			}
-
-			return true;
-		});
-
-		const requestBody: Record<string, unknown> = {
-			messages: normalizedMessages.map((msg: ApiChatMessageData) => {
-				const mapped: Record<string, unknown> = {
-					role: msg.role,
-					content: excludeReasoning ? ChatService.stripReasoningContent(msg.content) : msg.content,
-					tool_calls: msg.tool_calls,
-					tool_call_id: msg.tool_call_id
-				};
-
-				if (!excludeReasoning && msg.reasoning_content) {
-					mapped.reasoning_content = msg.reasoning_content;
-				}
-
-				return mapped;
-			}),
-			stream: false,
-			n_predict: 0
-		};
-
-		if (model) {
-			requestBody.model = model;
-		}
-
 		try {
-			await fetch(`./v1/chat/completions`, {
-				method: 'POST',
-				headers: getJsonHeaders(),
-				body: JSON.stringify(requestBody),
-				signal
-			});
+			const requestBody = {
+				...(await ChatService.buildCompletionRequest(messages, options)),
+				n_predict: 0,
+				stream: false,
+				add_generation_prompt: false
+			};
+			delete requestBody.return_progress;
+			delete requestBody.continue_final_message;
+			const response = await ChatService.postCompletion(requestBody, signal);
+			if (!response.ok) throw await ChatService.parseErrorResponse(response);
+			await response.arrayBuffer();
 		} catch (error) {
 			if (!isAbortError(error)) {
 				console.warn('[ChatService] Pre-encode request failed:', error);
@@ -1012,28 +975,6 @@ export class ChatService {
 	 *
 	 *
 	 */
-
-	/**
-	 * Strips legacy inline reasoning content tags from message content.
-	 * Handles both plain string content and multipart content arrays.
-	 */
-	private static stripReasoningContent(
-		content: string | ApiChatMessageContentPart[]
-	): string | ApiChatMessageContentPart[] {
-		const stripFromString = (text: string): string =>
-			text.replace(LEGACY_AGENTIC_REGEX.REASONING_BLOCK, '').trim();
-
-		if (typeof content === 'string') {
-			return stripFromString(content);
-		}
-
-		return content.map((part) => {
-			if (part.type === ContentPartType.TEXT && part.text) {
-				return { ...part, text: stripFromString(part.text) };
-			}
-			return part;
-		});
-	}
 
 	/**
 	 * Parses error response and creates appropriate error with context information

@@ -26,11 +26,13 @@ import { config, settingsStore } from '$lib/stores/settings.svelte';
 import { mcpResourceStore } from '$lib/stores/mcp-resources.svelte';
 import { serverStore } from '$lib/stores/server.svelte';
 import { mode } from 'mode-watcher';
+import { isExaSearchEndpoint } from '$lib/utils/mcp';
 import {
 	parseMcpServerSettings,
 	detectMcpTransportFromUrl,
 	uuid,
-	extractRootDomain
+	extractRootDomain,
+	withAbortSignal
 } from '$lib/utils';
 import {
 	MCPConnectionPhase,
@@ -40,14 +42,17 @@ import {
 	ColorMode,
 	UrlProtocol,
 	JsonSchemaType,
-	ToolCallType
+	ToolCallType,
+	ToolSource
 } from '$lib/enums';
 import {
 	DEFAULT_CACHE_TTL_MS,
 	DEFAULT_MCP_CONFIG,
 	EXPECTED_THEMED_ICON_PAIR_COUNT,
 	MCP_ALLOWED_ICON_MIME_TYPES,
-	MCP_SERVER_ID_PREFIX,
+	EXA_SEARCH_ENDPOINT,
+	EXA_SEARCH_TOOL,
+	MCP_CHAT_DISCOVERY_WAIT_MS,
 	MCP_RECONNECT_INITIAL_DELAY,
 	MCP_RECONNECT_BACKOFF_MULTIPLIER,
 	MCP_RECONNECT_MAX_DELAY,
@@ -73,11 +78,11 @@ import type {
 	MCPServerConfig,
 	MCPResourceIcon,
 	MCPResourceAttachment,
-	MCPResourceContent
+	MCPResourceContent,
+	ToolEntry
 } from '$lib/types';
 import type { ListChangedHandlers } from '@modelcontextprotocol/sdk/types.js';
 import type { DatabaseMessageExtraMcpResource, McpServerOverride } from '$lib/types/database';
-import type { SettingsConfigType } from '$lib/types/settings';
 
 class MCPStore {
 	private _isInitializing = $state(false);
@@ -92,68 +97,37 @@ class MCPStore {
 	private reconnectingServers = new Set<string>(); // Guard against concurrent reconnections
 	private configSignature: string | null = null;
 	private initPromise: Promise<boolean> | null = null;
-	private activeFlowCount = 0;
+	private idleChatSession?: { conversationId: string; signature: string; store: MCPStore };
+	private chatSessionClosed = false;
+	private chatDiscovery?: AbortController;
 
 	get isProxyAvailable(): boolean {
 		return serverStore.props?.cors_proxy_enabled ?? false;
 	}
 
-	/**
-	 * Generates a unique server ID from an optional ID string or index.
-	 */
-	#generateServerId(id: unknown, index: number): string {
-		if (typeof id === 'string' && id.trim()) {
-			return id.trim();
-		}
-
-		return `${MCP_SERVER_ID_PREFIX}-${index + 1}`;
+	get appWebSearchServer(): MCPServerSettingsEntry | undefined {
+		if (!serverStore.chatToolMode) return;
+		const saved = this.getServers().find(
+			(server) => !server.useProxy && isExaSearchEndpoint(server.url)
+		);
+		return (
+			saved ?? {
+				id: 'moeshift-web-search',
+				name: 'Web Search',
+				url: EXA_SEARCH_ENDPOINT,
+				enabled: true,
+				requestTimeoutSeconds: DEFAULT_MCP_CONFIG.requestTimeoutSeconds
+			}
+		);
 	}
 
-	/**
-	 * Parses raw server settings from config into MCPServerSettingsEntry array.
-	 */
-	#parseServerSettings(rawServers: unknown): MCPServerSettingsEntry[] {
-		if (!rawServers) {
-			return [];
-		}
-
-		let parsed: unknown;
-		if (typeof rawServers === 'string') {
-			const trimmed = rawServers.trim();
-			if (!trimmed) {
-				return [];
-			}
-
-			try {
-				parsed = JSON.parse(trimmed);
-			} catch (error) {
-				console.warn('[MCP] Failed to parse mcpServers JSON:', error);
-
-				return [];
-			}
-		} else {
-			parsed = rawServers;
-		}
-		if (!Array.isArray(parsed)) {
-			return [];
-		}
-
-		return parsed.map((entry, index) => {
-			const url = typeof entry?.url === 'string' ? entry.url.trim() : '';
-			const headers = typeof entry?.headers === 'string' ? entry.headers.trim() : undefined;
-
-			return {
-				id: this.#generateServerId((entry as { id?: unknown })?.id, index),
-				enabled: Boolean((entry as { enabled?: unknown })?.enabled),
-				url,
-				name: (entry as { name?: string })?.name,
-				requestTimeoutSeconds:
-					(entry as { requestTimeoutSeconds?: number })?.requestTimeoutSeconds ??
-					DEFAULT_MCP_CONFIG.requestTimeoutSeconds,
-				headers: headers || undefined,
-				useProxy: Boolean((entry as { useProxy?: unknown })?.useProxy)
-			} satisfies MCPServerSettingsEntry;
-		});
+	isAppWebSearchTool(toolName: string, serverId = this.toolsIndex.get(toolName)): boolean {
+		if (toolName !== EXA_SEARCH_TOOL) return false;
+		if (!serverId || serverId !== this.appWebSearchServer?.id) return false;
+		const connectionConfig = this.serverConfigs.get(serverId);
+		return (
+			!!connectionConfig && !connectionConfig.useProxy && isExaSearchEndpoint(connectionConfig.url)
+		);
 	}
 
 	/**
@@ -204,21 +178,12 @@ class MCPStore {
 	/**
 	 * Builds MCP client configuration from settings.
 	 */
-	#buildMcpClientConfig(
-		cfg: SettingsConfigType,
-		perChatOverrides?: McpServerOverride[]
-	): MCPClientConfig | undefined {
-		const rawServers = this.#parseServerSettings(cfg.mcpServers);
-		if (!rawServers.length) {
-			return undefined;
-		}
-
+	#buildMcpClientConfig(perChatOverrides?: McpServerOverride[]): MCPClientConfig | undefined {
 		const servers: Record<string, MCPServerConfig> = {};
 
-		for (const [index, entry] of rawServers.entries()) {
-			if (!this.#checkServerEnabled(entry, perChatOverrides)) continue;
+		for (const entry of this.getEnabledServersForConversation(perChatOverrides)) {
 			const normalized = this.#buildServerConfig(entry);
-			if (normalized) servers[this.#generateServerId(entry.id, index)] = normalized;
+			if (normalized) servers[entry.id] = normalized;
 		}
 
 		if (Object.keys(servers).length === 0) {
@@ -376,7 +341,10 @@ class MCPStore {
 	}
 
 	getServerById(serverId: string): MCPServerSettingsEntry | undefined {
-		return this.getServers().find((s) => s.id === serverId);
+		const appServer = this.appWebSearchServer;
+		return appServer?.id === serverId
+			? appServer
+			: this.getServers().find((s) => s.id === serverId);
 	}
 
 	/**
@@ -527,7 +495,7 @@ class MCPStore {
 
 	addServer(
 		serverData: Omit<MCPServerSettingsEntry, 'id' | 'requestTimeoutSeconds'> & { id?: string }
-	): void {
+	): string {
 		const servers = this.getServers();
 		const newServer: MCPServerSettingsEntry = {
 			id: serverData.id || (uuid() ?? `server-${Date.now()}`),
@@ -540,6 +508,7 @@ class MCPStore {
 			useProxy: serverData.useProxy
 		};
 		settingsStore.updateConfig(SETTINGS_KEYS.MCP_SERVERS, JSON.stringify([...servers, newServer]));
+		return newServer.id;
 	}
 
 	updateServer(id: string, updates: Partial<MCPServerSettingsEntry>): void {
@@ -565,15 +534,79 @@ class MCPStore {
 		return parseMcpServerSettings(config().mcpServers).some((s) => s.enabled && s.url.trim());
 	}
 	hasEnabledServers(perChatOverrides?: McpServerOverride[]): boolean {
-		return Boolean(this.#buildMcpClientConfig(config(), perChatOverrides));
+		return Boolean(this.#buildMcpClientConfig(perChatOverrides));
 	}
 
 	getEnabledServersForConversation(
 		perChatOverrides?: McpServerOverride[]
 	): MCPServerSettingsEntry[] {
-		return this.getServers().filter((server) => {
-			return this.#checkServerEnabled(server, perChatOverrides);
+		const appServer = this.appWebSearchServer;
+		const enabled = this.getServers().filter((server) => {
+			return server.id !== appServer?.id && this.#checkServerEnabled(server, perChatOverrides);
 		});
+		if (appServer) enabled.push(appServer);
+		return enabled;
+	}
+
+	/** Each running chat owns its connections. Reuse an idle session for the same chat and config. */
+	async openChatSession(
+		conversationId: string,
+		perChatOverrides?: McpServerOverride[],
+		signal?: AbortSignal
+	) {
+		if (!browser || signal?.aborted) return;
+		const mcpConfig = this.#buildMcpClientConfig(perChatOverrides);
+		const signature = mcpConfig ? JSON.stringify(mcpConfig) : null;
+		const idle = this.idleChatSession;
+		let store: MCPStore | undefined;
+		if (idle?.conversationId === conversationId) {
+			this.idleChatSession = undefined;
+			if (idle.signature === signature && (idle.store.initPromise || idle.store.isInitialized)) {
+				store = idle.store;
+			} else idle.store.closeChatSession();
+		}
+		if (!mcpConfig || !signature) return;
+
+		if (!store) {
+			store = new MCPStore();
+			store.chatDiscovery = new AbortController();
+			const discovery = store.initialize(signature, mcpConfig);
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			const deadline = new Promise<void>((resolve) => {
+				timer = setTimeout(resolve, MCP_CHAT_DISCOVERY_WAIT_MS);
+			});
+			try {
+				await withAbortSignal(Promise.race([discovery, deadline]), signal);
+			} catch (error) {
+				store.closeChatSession();
+				if (signal?.aborted) return;
+				throw error;
+			} finally {
+				clearTimeout(timer);
+			}
+			if (signal?.aborted || (!store.initPromise && !store.isInitialized)) {
+				store.closeChatSession();
+				return;
+			}
+		}
+
+		const session = { conversationId, signature, store };
+		let released = false;
+		return {
+			store,
+			release: () => {
+				if (released) return;
+				released = true;
+				this.idleChatSession?.store.closeChatSession();
+				this.idleChatSession = session;
+			}
+		};
+	}
+
+	private closeChatSession(): void {
+		this.chatSessionClosed = true;
+		this.chatDiscovery?.abort();
+		void this.shutdown();
 	}
 
 	async ensureInitialized(perChatOverrides?: McpServerOverride[]): Promise<boolean> {
@@ -581,19 +614,18 @@ class MCPStore {
 			return false;
 		}
 
-		const mcpConfig = this.#buildMcpClientConfig(config(), perChatOverrides);
+		const mcpConfig = this.#buildMcpClientConfig(perChatOverrides);
 		const signature = mcpConfig ? JSON.stringify(mcpConfig) : null;
 		if (!signature) {
 			await this.shutdown();
 
 			return false;
 		}
-		if (this.isInitialized && this.configSignature === signature) {
-			return true;
-		}
-
 		if (this.initPromise && this.configSignature === signature) {
 			return this.initPromise;
+		}
+		if (this.isInitialized && this.configSignature === signature) {
+			return true;
 		}
 
 		if (this.connections.size > 0 || this.initPromise) await this.shutdown();
@@ -623,55 +655,41 @@ class MCPStore {
 	): Promise<boolean> {
 		const clientInfo = mcpConfig.clientInfo ?? DEFAULT_MCP_CONFIG.clientInfo;
 		const capabilities = mcpConfig.capabilities ?? DEFAULT_MCP_CONFIG.capabilities;
-		const results = await Promise.allSettled(
+		await Promise.all(
 			serverEntries.map(async ([name, serverConfig]) => {
 				// Store config for reconnection
 				this.serverConfigs.set(name, serverConfig);
 
 				const listChangedHandlers = this.createListChangedHandlers(name);
-				const connection = await MCPService.connect(
-					name,
-					serverConfig,
-					clientInfo,
-					capabilities,
-					(phase) => {
-						// Handle WebSocket disconnection
-						if (phase === MCPConnectionPhase.DISCONNECTED) {
-							console.log(`[MCPStore][${name}] Connection lost, starting auto-reconnect`);
-							this.autoReconnect(name);
-						}
-					},
-					listChangedHandlers
-				);
+				try {
+					const connection = await MCPService.connect(
+						name,
+						serverConfig,
+						clientInfo,
+						capabilities,
+						(phase) => {
+							// Handle WebSocket disconnection
+							if (phase === MCPConnectionPhase.DISCONNECTED) {
+								console.log(`[MCPStore][${name}] Connection lost, starting auto-reconnect`);
+								this.autoReconnect(name);
+							}
+						},
+						listChangedHandlers,
+						this.chatDiscovery?.signal
+					);
+					if (this.chatSessionClosed || this.configSignature !== signature) {
+						await MCPService.disconnect(connection);
+						return;
+					}
 
-				return { name, connection };
+					this.connections.set(name, connection);
+					this.handleToolsListChanged(name, connection.tools);
+				} catch (error) {
+					if (!this.chatSessionClosed) console.error(`[MCPStore] Failed to connect:`, error);
+				}
 			})
 		);
-		if (this.configSignature !== signature) {
-			for (const result of results) {
-				if (result.status === 'fulfilled')
-					await MCPService.disconnect(result.value.connection).catch(console.warn);
-			}
-
-			return false;
-		}
-		for (const result of results) {
-			if (result.status === 'fulfilled') {
-				const { name, connection } = result.value;
-
-				this.connections.set(name, connection);
-
-				for (const tool of connection.tools) {
-					if (this.toolsIndex.has(tool.name))
-						console.warn(
-							`[MCPStore] Tool name conflict: "${tool.name}" exists in "${this.toolsIndex.get(tool.name)}" and "${name}". Using tool from "${name}".`
-						);
-					this.toolsIndex.set(tool.name, name);
-				}
-			} else {
-				console.error(`[MCPStore] Failed to connect:`, result.reason);
-			}
-		}
+		if (this.chatSessionClosed || this.configSignature !== signature) return false;
 
 		const successCount = this.connections.size;
 		if (successCount === 0 && serverEntries.length > 0) {
@@ -741,28 +759,8 @@ class MCPStore {
 		this.updateState({ toolCount: this.toolsIndex.size });
 	}
 
-	acquireConnection(): void {
-		this.activeFlowCount++;
-	}
-
-	/**
-	 * Release a connection reference.
-	 * By default, keeps connections alive for reuse (shutdownIfUnused=false).
-	 * MCP spec encourages long-lived sessions to avoid reconnection overhead.
-	 */
-	async releaseConnection(shutdownIfUnused = false): Promise<void> {
-		this.activeFlowCount = Math.max(0, this.activeFlowCount - 1);
-		if (shutdownIfUnused && this.activeFlowCount === 0) {
-			await this.shutdown();
-		}
-	}
-
-	getActiveFlowCount(): number {
-		return this.activeFlowCount;
-	}
-
 	async shutdown(): Promise<void> {
-		if (this.initPromise) {
+		if (this.initPromise && !this.chatSessionClosed) {
 			await this.initPromise.catch(() => {});
 			this.initPromise = null;
 		}
@@ -853,6 +851,7 @@ class MCPStore {
 	 * the guard entry has been removed.
 	 */
 	private async autoReconnect(serverName: string): Promise<void> {
+		if (this.chatSessionClosed) return;
 		// Guard against concurrent reconnections
 		if (this.reconnectingServers.has(serverName)) {
 			console.log(`[MCPStore][${serverName}] Reconnection already in progress, skipping`);
@@ -876,22 +875,25 @@ class MCPStore {
 		try {
 			while (true) {
 				await new Promise((resolve) => setTimeout(resolve, backoff));
+				if (this.chatSessionClosed) return;
 
 				console.log(`[MCPStore][${serverName}] Auto-reconnecting...`);
 
+				let timeout: ReturnType<typeof setTimeout> | undefined;
 				try {
 					// Per-attempt timeout: reject if the server doesn't respond in time,
 					// then fall through to backoff logic as with any other failure.
-					const timeoutPromise = new Promise<never>((_, reject) =>
-						setTimeout(
-							() =>
-								reject(
-									new Error(
-										`Reconnect attempt timed out after ${MCP_RECONNECT_ATTEMPT_TIMEOUT_MS}ms`
-									)
-								),
-							MCP_RECONNECT_ATTEMPT_TIMEOUT_MS
-						)
+					const timeoutPromise = new Promise<never>(
+						(_, reject) =>
+							(timeout = setTimeout(
+								() =>
+									reject(
+										new Error(
+											`Reconnect attempt timed out after ${MCP_RECONNECT_ATTEMPT_TIMEOUT_MS}ms`
+										)
+									),
+								MCP_RECONNECT_ATTEMPT_TIMEOUT_MS
+							))
 					);
 
 					needsReconnect = false;
@@ -917,7 +919,18 @@ class MCPStore {
 						listChangedHandlers
 					);
 
-					const connection = await Promise.race([connectPromise, timeoutPromise]);
+					const connection = await Promise.race([connectPromise, timeoutPromise]).catch((error) => {
+						// A connection that finishes after the timeout has no owner.
+						void connectPromise.then(
+							(lateConnection) => MCPService.disconnect(lateConnection),
+							() => {}
+						);
+						throw error;
+					});
+					if (this.chatSessionClosed) {
+						await MCPService.disconnect(connection);
+						return;
+					}
 
 					// Replace old connection with new one
 					this.connections.set(serverName, connection);
@@ -932,13 +945,15 @@ class MCPStore {
 				} catch (error) {
 					console.warn(`[MCPStore][${serverName}] Reconnection failed:`, error);
 					backoff = Math.min(backoff * MCP_RECONNECT_BACKOFF_MULTIPLIER, MCP_RECONNECT_MAX_DELAY);
+				} finally {
+					clearTimeout(timeout);
 				}
 			}
 		} finally {
 			this.reconnectingServers.delete(serverName);
 			// If the phase callback signalled a disconnect while this function held
 			// the guard, kick off a fresh reconnect now that the guard is released.
-			if (needsReconnect) {
+			if (needsReconnect && !this.chatSessionClosed) {
 				console.log(
 					`[MCPStore][${serverName}] Deferred disconnect detected, restarting auto-reconnect`
 				);
@@ -948,28 +963,46 @@ class MCPStore {
 	}
 
 	getToolDefinitionsForLLM(): OpenAIToolDefinition[] {
-		const tools: OpenAIToolDefinition[] = [];
+		return this.getToolEntriesForLLM().map(({ definition }) => definition);
+	}
 
-		for (const connection of this.connections.values()) {
+	getToolEntriesForLLM(): ToolEntry[] {
+		const tools = new Map<string, ToolEntry>();
+
+		// Keep prompt schemas in configuration order even when connections finish out of order.
+		for (const serverId of this.serverConfigs.keys()) {
+			const connection = this.connections.get(serverId);
+			if (!connection) continue;
 			for (const tool of connection.tools) {
+				const previous = tools.get(tool.name);
+				if (previous && this.isAppWebSearchTool(tool.name, previous.serverId)) continue;
 				const rawSchema = (tool.inputSchema as Record<string, unknown>) ?? {
 					type: JsonSchemaType.OBJECT,
 					properties: {},
 					required: []
 				};
 
-				tools.push({
-					type: ToolCallType.FUNCTION as const,
-					function: {
-						name: tool.name,
-						description: tool.description,
-						parameters: this.normalizeSchemaProperties(rawSchema)
+				tools.set(tool.name, {
+					source: ToolSource.MCP,
+					serverId,
+					serverName:
+						connection.serverInfo?.title ||
+						connection.serverInfo?.name ||
+						this.serverConfigs.get(serverId)?.url ||
+						serverId,
+					definition: {
+						type: ToolCallType.FUNCTION,
+						function: {
+							name: tool.name,
+							description: tool.description,
+							parameters: this.normalizeSchemaProperties(rawSchema)
+						}
 					}
 				});
 			}
 		}
 
-		return tools;
+		return [...tools.values()];
 	}
 
 	private normalizeSchemaProperties(schema: Record<string, unknown>): Record<string, unknown> {
@@ -1134,12 +1167,12 @@ class MCPStore {
 		return MCPService.getPrompt(connection, promptName, args);
 	}
 
-	async executeTool(toolCall: MCPToolCall, signal?: AbortSignal): Promise<ToolExecutionResult> {
+	async executeTool(
+		serverName: string,
+		toolCall: MCPToolCall,
+		signal?: AbortSignal
+	): Promise<ToolExecutionResult> {
 		const toolName = toolCall.function.name;
-
-		const serverName = this.toolsIndex.get(toolName);
-		if (!serverName) throw new Error(`Unknown tool: ${toolName}`);
-
 		const connection = this.connections.get(serverName);
 		if (!connection) throw new Error(`Server "${serverName}" is not connected`);
 
@@ -1149,32 +1182,6 @@ class MCPStore {
 			return await MCPService.callTool(connection, { name: toolName, arguments: args }, signal);
 		} catch (error) {
 			// Session expired (server restarted) - reconnect and retry once
-			if (MCPService.isSessionExpiredError(error)) {
-				await this.reconnectServer(serverName);
-
-				const newConnection = this.connections.get(serverName);
-				if (!newConnection) throw new Error(`Failed to reconnect to "${serverName}"`);
-
-				return MCPService.callTool(newConnection, { name: toolName, arguments: args }, signal);
-			}
-
-			throw error;
-		}
-	}
-
-	async executeToolByName(
-		toolName: string,
-		args: Record<string, unknown>,
-		signal?: AbortSignal
-	): Promise<ToolExecutionResult> {
-		const serverName = this.toolsIndex.get(toolName);
-		if (!serverName) throw new Error(`Unknown tool: ${toolName}`);
-		const connection = this.connections.get(serverName);
-		if (!connection) throw new Error(`Server "${serverName}" is not connected`);
-
-		try {
-			return await MCPService.callTool(connection, { name: toolName, arguments: args }, signal);
-		} catch (error) {
 			if (MCPService.isSessionExpiredError(error)) {
 				await this.reconnectServer(serverName);
 

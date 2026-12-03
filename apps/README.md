@@ -36,11 +36,13 @@ until then the engine drafts from repeated text alone. See measurements for
 [Qwen3.6](../MACM5MAX36GB.md#dspark-drafting-for-qwen36-uncommitted) and
 [Inkling](../MACM5MAX36GB.md#dspark-drafting-for-inkling-uncommitted).
 
-The web chat has the engine's built-in tools: it can read and search files on this Mac and tell the
-date, and asks before each use. **Let the chat run commands and change files** (off by default) also
-lets it run shell commands and write or edit files, as you; anyone with the API key can then use
-them over the network. The tools are off without the web chat and while the model is shared on the
-network without the API key.
+In **Web chat → Tools**, **Read-only local tools** lets the chat read and search files and tell the
+date. **All local tools** adds shell commands and file changes, which run as your macOS user.
+Choose **All local tools + web search, ask first** to enable those tools and Exa search in every
+chat with normal browser approvals. **All local tools + web search, no prompts** runs those same
+tools without asking. Other MCP servers keep their existing approvals. The app's tool modes
+require the web chat and an API key when the server is shared over the network. Stop the engine to
+change modes, then start it and reopen the chat.
 
 MoEShift Inkling has an **Image input** checkbox, off by default. Turning it on downloads the model's
 vision encoder (0.64 GB, pinned revision) into the model folder in the background; from the next
@@ -103,6 +105,21 @@ GGUF, run setup from it and delete the original shards once the stripped GGUF is
   local network** on, other computers can open it at the network address shown; when the API key
   is required, the page asks for it once. Turning off **Chat in the browser** (on by default)
   removes the page, leaving only the API; change it while the engine is stopped.
+- With either local-only mode, **Web Search** in **+ → Tools** is off initially. Turn it on to use Exa's hosted search
+  through MCP without an API key. The browser asks for permission before sending a search query
+  to Exa unless you have already allowed the tool. Changing the switch in a blank chat sets the
+  default for new chats in that browser. In an existing conversation it applies to that chat.
+- Each running chat keeps its own MCP connections and tool list. When two servers offer the same
+  tool name, the approval applies to the server shown in the chat. The browser keeps one idle
+  session for a follow-up in the same conversation with the same MCP configuration.
+- When a chat opens new MCP connections, it waits up to one second for their tool lists. The
+  reply uses the tools ready at that point. A server that connects in the background can be used
+  on a later turn in the same chat.
+- Rapid MCP toggle changes in an existing chat are applied in order. Each change is saved to the
+  chat where you made it, even if you switch chats while it is saving.
+- **Settings → Developer → Pre-fill KV cache after response** is off by default. When the worker
+  is idle after a tool-enabled reply, it warms the next turn's cache with the same tool definitions
+  and the full conversation, including tool results.
 - **Connect a client** with the model ID shown and one of two URLs; a client that sends another
   model ID, or none, gets this model:
   - **OpenAI URL** (`http://127.0.0.1:<port>/v1`): chat completions (`/v1/chat/completions`),

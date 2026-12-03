@@ -36,7 +36,7 @@ enum SelfTest {
         }
         if args.contains("--lan") { model.settings.shareOnNetwork = true }
         if args.contains("--local") { model.settings.shareOnNetwork = false }
-        if args.contains("--write-tools") { model.settings.chatWriteTools = true }
+        if args.contains("--write-tools") { model.settings.chatToolMode = .local }
         if args.contains("--no-key") { model.settings.requireAPIKey = false }
         if args.contains("--no-web-chat") { model.settings.webChat = false }
         if let i = args.firstIndex(of: "--effort"), i + 1 < args.count { model.settings.reasoningEffort = args[i + 1] }

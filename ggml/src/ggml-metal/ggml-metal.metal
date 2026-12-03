@@ -1868,6 +1868,58 @@ kernel void kernel_inkling_conv_f32(
     out[c] = args.scale * t + args.bias;
 }
 
+// NT = 2-4 tokens of the same convolution (a speculative check), as CONCAT, one CPY per rollback plane,
+// SSM_CONV (kernel_ssm_conv_f32_f32_batched_4: 0 + dot of 4 per token), ADD and SCALE compute them: the
+// same result. One thread per channel reads all of its inputs before it writes (the output may share
+// memory with the new inputs and the residual, element for element); plane k of the cache gets the 3
+// inputs before the last k tokens.
+template<int NT>
+kernel void kernel_inkling_conv_mr_impl(
+        constant ggml_metal_kargs_inkling_conv & args,
+        device const char  * past,
+        device const char  * cur,
+        device const char  * w,
+        device const char  * res,
+        device       float * out,
+        device       float * state0,
+        device       float * state1,
+        device       float * state2,
+        device       float * state3,
+        uint c [[thread_position_in_grid]]) {
+    if (c >= uint(args.n_channels)) {
+        return;
+    }
+    float x[3 + NT];
+    device const char * p = past + c*args.past_nb1;
+    x[0] = *(device const float *) (p);
+    x[1] = *(device const float *) (p +   args.past_nb0);
+    x[2] = *(device const float *) (p + 2*args.past_nb0);
+    for (int t = 0; t < NT; ++t) {
+        x[3 + t] = *(device const float *) (cur + c*args.cur_nb1 + t*args.cur_nb0);
+    }
+
+    // plane k: x[NT - k], x[NT - k + 1], x[NT - k + 2]
+    if (args.n_planes > 0) { state0[3*c + 0] = x[NT    ]; state0[3*c + 1] = x[NT + 1]; state0[3*c + 2] = x[NT + 2]; }
+    if (args.n_planes > 1) { state1[3*c + 0] = x[NT - 1]; state1[3*c + 1] = x[NT    ]; state1[3*c + 2] = x[NT + 1]; }
+    if (args.n_planes > 2) { state2[3*c + 0] = x[NT - 2]; state2[3*c + 1] = x[NT - 1]; state2[3*c + 2] = x[NT    ]; }
+    if (args.n_planes > 3) { state3[3*c + 0] = x[NT - 3]; state3[3*c + 1] = x[NT - 2]; state3[3*c + 2] = x[NT - 1]; }
+
+    const float4 wc = *(device const float4 *) (w + c*args.w_nb1);
+    for (int t = 0; t < NT; ++t) {
+        float sumf = 0.0f;
+        sumf += dot(float4(x[t], x[t + 1], x[t + 2], x[t + 3]), wc);
+
+        const float v = *(device const float *) (res + c*args.res_nb0 + t*args.res_nb1) + sumf;
+        out[t*args.n_channels + c] = args.scale * v + args.bias;
+    }
+}
+
+typedef decltype(kernel_inkling_conv_mr_impl<2>) kernel_inkling_conv_mr_t;
+
+template [[host_name("kernel_inkling_conv_f32_2")]] kernel kernel_inkling_conv_mr_t kernel_inkling_conv_mr_impl<2>;
+template [[host_name("kernel_inkling_conv_f32_3")]] kernel kernel_inkling_conv_mr_t kernel_inkling_conv_mr_impl<3>;
+template [[host_name("kernel_inkling_conv_f32_4")]] kernel kernel_inkling_conv_mr_t kernel_inkling_conv_mr_impl<4>;
+
 // llama_model_inkling2_loop::graph::control after its projections, as TANH, MUL, SUB, TANH, MUL and ADD
 // compute it: each product is rounded before it is added, as when it went through memory.
 kernel void kernel_inkling_ctrl_f32(

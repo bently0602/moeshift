@@ -336,6 +336,20 @@ export class DatabaseService {
 		});
 	}
 
+	/** Read and change MCP overrides in the same IndexedDB write transaction. */
+	static async updateMcpServerOverrides(
+		id: string,
+		update: (overrides: readonly McpServerOverride[]) => McpServerOverride[]
+	): Promise<Pick<DatabaseConversation, 'mcpServerOverrides'> | undefined> {
+		let changes: Pick<DatabaseConversation, 'mcpServerOverrides'> | undefined;
+		await db[IDXDB_TABLES.conversations].update(id, (conversation) => {
+			const overrides = update(conversation.mcpServerOverrides ?? []);
+			changes = { mcpServerOverrides: overrides.length > 0 ? overrides : undefined };
+			Object.assign(conversation, changes, { lastModified: Date.now() });
+		});
+		return changes;
+	}
+
 	/**
 	 *
 	 *

@@ -54,6 +54,12 @@ class ServerStore {
 		return this.props?.ui_settings ?? this.props?.webui_settings;
 	}
 
+	get chatToolMode(): 'all' | 'automatic' | undefined {
+		if (this.error) return;
+		const mode = this.uiSettings?.moeshiftToolMode;
+		return mode === 'all' || mode === 'automatic' ? mode : undefined;
+	}
+
 	get isRouterMode(): boolean {
 		return this.role === ServerRole.ROUTER;
 	}

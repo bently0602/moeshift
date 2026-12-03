@@ -91,14 +91,16 @@ struct MainView: View {
                     }
                 }
                 if model.settings.webChat {
-                    Toggle("Let the chat run commands and change files", isOn: $model.settings.chatWriteTools)
-                        .disabled(locked || (model.settings.shareOnNetwork && !model.settings.requireAPIKey))
-                    Text(model.settings.shareOnNetwork && !model.settings.requireAPIKey
-                         ? "The chat's tools are off while the network can use the model without the API key."
-                         : model.settings.chatWriteTools
-                         ? "The model can also run shell commands and write or edit files on this Mac, as you. The chat asks before each one\(model.settings.shareOnNetwork ? "; anyone with the API key can use them" : "")."
-                         : "The chat's tools can read and search files on this Mac and tell the date; the chat asks before each use. Turn this on to also let it run commands and change files.")
-                        .font(.caption).foregroundStyle(model.settings.chatWriteTools ? .orange : .secondary)
+                    Picker("Tools", selection: $model.settings.chatToolMode) {
+                        Text("Read-only local tools").tag(ChatToolMode.readOnly)
+                        Text("All local tools").tag(ChatToolMode.local)
+                        Text("All local tools + web search, ask first").tag(ChatToolMode.all)
+                        Text("All local tools + web search, no prompts").tag(ChatToolMode.automatic)
+                    }
+                    .disabled(locked || !model.settings.canUseChatTools)
+                    Text(chatToolsDescription)
+                        .font(.caption)
+                        .foregroundStyle(model.settings.canUseChatTools && model.settings.chatToolMode != .readOnly ? .orange : .secondary)
                 }
                 Text(model.settings.webChat
                      ? (model.settings.engineAPIKey != nil
@@ -183,6 +185,22 @@ struct MainView: View {
     }
 
     private var locked: Bool { engine.state.isRunning || engine.state == .stopping }
+
+    private var chatToolsDescription: String {
+        guard model.settings.canUseChatTools else {
+            return "The app's tool modes require an API key when the server is shared on the network."
+        }
+        switch model.settings.chatToolMode {
+        case .readOnly:
+            return "The chat can read and search files on this Mac and tell the date."
+        case .local:
+            return "The chat can also run shell commands and change files on this Mac as you."
+        case .all:
+            return "The chat can run shell commands, change files, and send search queries to Exa. The browser asks for approval unless you have already allowed the tool."
+        case .automatic:
+            return "The chat can run shell commands, change files, and send search queries to Exa without asking."
+        }
+    }
     /// The port was changed while the engine runs on another one.
     private var portChanged: Bool { engine.port.map { $0 != model.settings.port } ?? false }
 

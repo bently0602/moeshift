@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Client } from '@modelcontextprotocol/sdk/client';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { MCPService } from '$lib/services/mcp.service';
 import { MCPConnectionPhase, MCPTransportType } from '$lib/enums';
-import type { MCPConnectionLog, MCPServerConfig } from '$lib/types';
+import type { MCPConnection, MCPConnectionLog, MCPServerConfig } from '$lib/types';
 
 type DiagnosticFetchFactory = (
 	serverName: string,
@@ -26,6 +27,45 @@ describe('MCPService', () => {
 	afterEach(() => {
 		vi.restoreAllMocks();
 		vi.unstubAllGlobals();
+	});
+
+	it('closes the client when the remote session cannot be terminated', async () => {
+		const transport = new StreamableHTTPClientTransport(new URL('https://example.com/mcp'));
+		vi.spyOn(transport, 'terminateSession').mockRejectedValue(new Error('Session expired'));
+		vi.spyOn(console, 'warn').mockImplementation(() => {});
+		const close = vi.fn().mockResolvedValue(undefined);
+		const connection = {
+			client: { close },
+			serverName: 'test-server',
+			transport
+		} as unknown as MCPConnection;
+
+		await MCPService.disconnect(connection);
+
+		expect(close).toHaveBeenCalledOnce();
+	});
+
+	it('closes the connection when initial tool discovery is cancelled', async () => {
+		vi.spyOn(Client.prototype, 'connect').mockResolvedValue();
+		const listTools = vi
+			.spyOn(Client.prototype, 'listTools')
+			.mockImplementation(() => new Promise(() => {}));
+		const close = vi.spyOn(Client.prototype, 'close').mockResolvedValue();
+		const controller = new AbortController();
+		const connecting = MCPService.connect(
+			'test-server',
+			{ url: 'https://example.com/mcp', transport: MCPTransportType.STREAMABLE_HTTP },
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			controller.signal
+		);
+		const aborted = expect(connecting).rejects.toMatchObject({ name: 'AbortError' });
+		await vi.waitFor(() => expect(listTools).toHaveBeenCalled());
+		controller.abort();
+		await aborted;
+		expect(close).toHaveBeenCalledOnce();
 	});
 
 	it('stops transport phase logging after handshake diagnostics are disabled', async () => {

@@ -8,6 +8,7 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-memory.h"
+#include "llama-memory-hybrid-iswa.h"
 #include "llama-mmap.h"
 #include "llama-moe-slot.h"
 #include "llama-model.h"
@@ -4167,6 +4168,13 @@ llama_pos llama_memory_seq_pos_min(
     }
 
     return mem->seq_pos_min(seq_id);
+}
+
+llama_pos llama_memory_seq_pos_min_attn(llama_memory_t mem, llama_seq_id seq_id) {
+    if (const auto * hybrid = dynamic_cast<const llama_memory_hybrid_iswa *>(mem)) {
+        return hybrid->get_mem_attn()->seq_pos_min(seq_id);
+    }
+    return llama_memory_seq_pos_min(mem, seq_id);
 }
 
 llama_pos llama_memory_seq_pos_max(

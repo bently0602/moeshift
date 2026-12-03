@@ -2,6 +2,7 @@
 	import { ChevronDown, ChevronRight } from '@lucide/svelte';
 	import { Checkbox } from '$lib/components/ui/checkbox';
 	import * as Collapsible from '$lib/components/ui/collapsible';
+	import WebSearchToggle from '$lib/components/app/mcp/WebSearchToggle.svelte';
 	import { TruncatedText, McpServerIdentity } from '$lib/components/app';
 	import { toolsStore } from '$lib/stores/tools.svelte';
 	import { permissionsStore } from '$lib/stores/permissions.svelte';
@@ -19,6 +20,8 @@
 		}
 	}
 </script>
+
+<WebSearchToggle />
 
 {#if groups.length === 0}
 	<div class="py-8 text-center text-sm text-muted-foreground">No tools available</div>
@@ -65,10 +68,12 @@
 						{#each group.tools as tool (tool.function.name)}
 							{@const toolName = tool.function.name}
 							{@const isEnabled = toolsStore.isToolEnabled(toolName)}
-							{@const permissionKey = toolsStore.getPermissionKey(toolName)}
-							{@const isAlwaysAllowed = permissionKey
-								? permissionsStore.hasTool(permissionKey)
-								: false}
+							{@const permissionKey = toolsStore.getPermissionKey({
+								source: group.source,
+								serverId: group.serverId,
+								definition: tool
+							})}
+							{@const isAlwaysAllowed = permissionsStore.hasTool(permissionKey)}
 
 							<div class="flex items-center gap-2 rounded px-2 py-1.5 text-sm hover:bg-muted/50">
 								<TruncatedText text={toolName} class="flex-1" showTooltip={true} />
@@ -76,6 +81,7 @@
 								<div class="flex w-16 shrink-0 justify-center">
 									<Checkbox
 										checked={isEnabled}
+										disabled={toolsStore.isAppManagedTool(toolName)}
 										onCheckedChange={() => toolsStore.toggleTool(toolName)}
 										class="h-4 w-4"
 									/>
@@ -86,9 +92,9 @@
 										checked={isAlwaysAllowed}
 										onCheckedChange={() => {
 											if (isAlwaysAllowed) {
-												permissionsStore.revokeTool(permissionKey!);
+												permissionsStore.revokeTool(permissionKey);
 											} else {
-												permissionsStore.allowTool(permissionKey!);
+												permissionsStore.allowTool(permissionKey);
 											}
 										}}
 										class="h-4 w-4"

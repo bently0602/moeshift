@@ -610,72 +610,40 @@ class ConversationsStore {
 	 * @param enabled - The enabled state, or undefined to remove override
 	 */
 	async setMcpServerOverride(serverId: string, enabled: boolean | undefined): Promise<void> {
-		if (!this.activeConversation) {
-			this.setPendingMcpServerOverride(serverId, enabled);
+		await this.updateMcpServerOverride(serverId, enabled);
+	}
+
+	private async updateMcpServerOverride(
+		serverId: string,
+		change: boolean | 'toggle' | undefined
+	): Promise<void> {
+		const conversationId = this.activeConversation?.id;
+		const update = (current: readonly McpServerOverride[]): McpServerOverride[] => {
+			if (change === undefined) return current.filter((entry) => entry.serverId !== serverId);
+
+			const overrides = [...current];
+			const index = overrides.findIndex((entry) => entry.serverId === serverId);
+			const enabled = change === 'toggle' ? !overrides[index]?.enabled : change;
+			if (index === -1) overrides.push({ serverId, enabled });
+			else overrides[index] = { serverId, enabled };
+			return overrides;
+		};
+
+		if (!conversationId) {
+			this.pendingMcpServerOverrides = update(this.pendingMcpServerOverrides);
+			this.saveMcpDefaults();
 			return;
 		}
 
-		// Clone to plain objects to avoid Proxy serialization issues with IndexedDB
-		const currentOverrides = (this.activeConversation.mcpServerOverrides || []).map(
-			(o: McpServerOverride) => ({
-				serverId: o.serverId,
-				enabled: o.enabled
-			})
+		const changes = await DatabaseService.updateMcpServerOverrides(conversationId, update);
+		if (!changes) return;
+
+		if (this.activeConversation?.id === conversationId) {
+			this.activeConversation = { ...this.activeConversation, ...changes };
+		}
+		this.conversations = this.conversations.map((conversation) =>
+			conversation.id === conversationId ? { ...conversation, ...changes } : conversation
 		);
-		let newOverrides: McpServerOverride[];
-
-		if (enabled === undefined) {
-			newOverrides = currentOverrides.filter((o: McpServerOverride) => o.serverId !== serverId);
-		} else {
-			const existingIndex = currentOverrides.findIndex(
-				(o: McpServerOverride) => o.serverId === serverId
-			);
-			if (existingIndex >= 0) {
-				newOverrides = [...currentOverrides];
-				newOverrides[existingIndex] = { serverId, enabled };
-			} else {
-				newOverrides = [...currentOverrides, { serverId, enabled }];
-			}
-		}
-
-		await DatabaseService.updateConversation(this.activeConversation.id, {
-			mcpServerOverrides: newOverrides.length > 0 ? newOverrides : undefined
-		});
-
-		this.activeConversation = {
-			...this.activeConversation,
-			mcpServerOverrides: newOverrides.length > 0 ? newOverrides : undefined
-		};
-
-		const convIndex = this.conversations.findIndex((c) => c.id === this.activeConversation!.id);
-		if (convIndex !== -1) {
-			this.conversations[convIndex].mcpServerOverrides =
-				newOverrides.length > 0 ? newOverrides : undefined;
-			this.conversations = [...this.conversations];
-		}
-	}
-
-	/**
-	 * Sets or removes a pending MCP server override (for new conversations).
-	 */
-	private setPendingMcpServerOverride(serverId: string, enabled: boolean | undefined): void {
-		if (enabled === undefined) {
-			this.pendingMcpServerOverrides = this.pendingMcpServerOverrides.filter(
-				(o) => o.serverId !== serverId
-			);
-		} else {
-			const existingIndex = this.pendingMcpServerOverrides.findIndex(
-				(o) => o.serverId === serverId
-			);
-			if (existingIndex >= 0) {
-				const newOverrides = [...this.pendingMcpServerOverrides];
-				newOverrides[existingIndex] = { serverId, enabled };
-				this.pendingMcpServerOverrides = newOverrides;
-			} else {
-				this.pendingMcpServerOverrides = [...this.pendingMcpServerOverrides, { serverId, enabled }];
-			}
-		}
-		this.saveMcpDefaults();
 	}
 
 	/**
@@ -683,8 +651,7 @@ class ConversationsStore {
 	 * @param serverId - The server ID to toggle
 	 */
 	async toggleMcpServerForChat(serverId: string): Promise<void> {
-		const currentEnabled = this.isMcpServerEnabledForChat(serverId);
-		await this.setMcpServerOverride(serverId, !currentEnabled);
+		await this.updateMcpServerOverride(serverId, 'toggle');
 	}
 
 	/**

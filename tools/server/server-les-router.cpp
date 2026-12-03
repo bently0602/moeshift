@@ -3,6 +3,8 @@
 
 #include <cpp-httplib/httplib.h>
 #include <cerrno>
+#include <algorithm>
+#include <cctype>
 #include <cstring>
 #include <strings.h>
 #include <cstdlib>
@@ -192,7 +194,11 @@ void apply_overrides(json & config, int argc, char ** argv) {
 
 void validate_config(const json & config, const std::filesystem::path & base, std::string & binary,
                      common_params & params, std::set<std::string> & aliases) {
-    check_keys(config, {"binary", "host", "port", "api-key", "no-api-key", "web-chat", "models"});
+    check_keys(config, {"binary", "host", "port", "api-key", "no-api-key", "web-chat", "chat-tools", "models"});
+    if (config.contains("chat-tools")) {
+        const auto & mode = config.at("chat-tools");
+        require(mode == "all" || mode == "automatic", "chat-tools must be all or automatic");
+    }
     if (config.contains("binary")) binary = resolve_path(base, config.at("binary"));
     else {
 #ifdef __APPLE__
@@ -242,7 +248,7 @@ void validate_config(const json & config, const std::filesystem::path & base, st
         "GGML_METAL_FA_GROUP_HEADS", "GGML_METAL_MV_EXACT_ROWS", "GGML_METAL_N_CB", "LLAMA_DFLASH_SHARE_EMBD", "LLAMA_GPU_KEEPALIVE", "LLAMA_MOE_DECODE_ROWS", "LLAMA_MOE_DECODE_WINDOW", "LLAMA_MOE_LATE_MIX",
         "LLAMA_MOE_LATE_PREFETCH", "LLAMA_MOE_LATE_READ", "LLAMA_MOE_LOOKAHEAD_PREFETCH",
         "LLAMA_MOE_PREFETCH_READ", "LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH",
-        "LLAMA_MOE_PREFILL_PIPELINE", "LLAMA_MOE_PROTECTED_SLOTS", "LLAMA_MOE_QUIET"};
+        "LLAMA_MOE_PREFILL_PIPELINE", "LLAMA_MOE_PROTECTED_SLOTS", "LLAMA_MOE_QUIET", "LLAMA_SPEC_ADAPT_MIN"};
     for (const auto & entry : models.items()) {
         scalar(entry.key());
         check_keys(entry.value(), {"args", "env"});
@@ -289,16 +295,29 @@ void validate_config(const json & config, const std::filesystem::path & base, st
 #endif
 } // namespace
 
-bool les_tools_request_allowed(const std::map<std::string, std::string> & headers, bool same_host) {
-    const auto header = [&](const char * name) -> std::string {
-        for (const auto & [key, value] : headers) {
-            if (strcasecmp(key.c_str(), name) == 0) {
-                return value;
-            }
+std::string les_header(const std::map<std::string, std::string> & headers, const char * name) {
+    for (const auto & [key, value] : headers) {
+        if (strcasecmp(key.c_str(), name) == 0) {
+            return value;
         }
-        return "";
+    }
+    return "";
+}
+
+bool les_tools_request_allowed(const std::map<std::string, std::string> & headers, bool same_host, bool any_name) {
+    // host names compare without case and without a trailing dot
+    const auto normalize = [](std::string value) {
+        std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) { return (char) std::tolower(c); });
+        const auto colon = value.rfind(':');
+        const auto bracket = value.rfind(']');
+        const bool port = colon != std::string::npos && (bracket == std::string::npos || bracket < colon);
+        const auto dot = port ? colon : value.size();
+        if (dot > 0 && value[dot - 1] == '.') {
+            value.erase(dot - 1, 1);
+        }
+        return value;
     };
-    const std::string origin = header("Origin");
+    const std::string origin = normalize(les_header(headers, "Origin"));
     if (origin.empty()) {
         return true;
     }
@@ -306,8 +325,11 @@ bool les_tools_request_allowed(const std::map<std::string, std::string> & header
     if (origin.rfind(scheme, 0) != 0) {
         return false;
     }
-    if (same_host && origin != scheme + header("Host")) {
+    if (same_host && origin != scheme + normalize(les_header(headers, "Host"))) {
         return false;
+    }
+    if (any_name) {
+        return true;
     }
     std::string name = origin.substr(scheme.size());
     if (!name.empty() && name[0] == '[') {
@@ -355,13 +377,18 @@ int run_les_router(const char * config_path, const volatile std::sig_atomic_t & 
         } else {
             validate_config(config, base, binary, params, aliases);
         }
-        // The built-in tools are for the web chat: off without it, and on a network address without
-        // an API key, where anyone could call them.
+        // Only enable the web chat's tool modes on loopback or with an API key.
         {
             const bool loopback = params.hostname == "127.0.0.1" || params.hostname == "::1" || params.hostname == "localhost";
-            if (!params.ui || (!loopback && params.api_keys.empty())) {
-                for (auto & entry : config.at("models").items()) {
-                    entry.value().at("args").erase("tools");
+            const bool allow_tools = params.ui && (loopback || !params.api_keys.empty());
+            const auto mode = config.value("chat-tools", std::string());
+            for (auto & entry : config.at("models").items()) {
+                auto & args = entry.value().at("args");
+                if (!allow_tools) {
+                    args.erase("tools");
+                } else if (!mode.empty()) {
+                    args["tools"] = "all";
+                    args["ui-config"] = json{{"moeshiftToolMode", mode}}.dump();
                 }
             }
         }
@@ -407,7 +434,8 @@ int run_les_router(const char * config_path, const volatile std::sig_atomic_t & 
         // The web chat (llama.cpp's UI, served at /) reads the worker's settings and slots. These
         // reads do not wait for a running request; only the first one, with no worker yet, loads it.
         const auto worker_call = [&](const server_http_req & req, const char * method) -> server_http_res_ptr {
-            const auto cancelled = [&req, &stop_requested] { return stop_requested || req.should_stop(); };
+            // req may be a copy that ends here: hold the HTTP request's own stop check
+            const auto cancelled = [&should_stop = req.should_stop, &stop_requested] { return stop_requested || should_stop(); };
             const auto path = req.query_string.empty() ? req.path : req.path + "?" + req.query_string;
             std::shared_ptr<void> lease;
             int port;
@@ -435,10 +463,17 @@ int run_les_router(const char * config_path, const volatile std::sig_atomic_t & 
         // The web chat's built-in tools (GET lists them, POST runs one), from its own page only.
         const auto tools = [&](const char * method) {
             return [&, method](const server_http_req & req) -> server_http_res_ptr {
-                if (!les_tools_request_allowed(req.headers, true)) {
+                if (!les_tools_request_allowed(req.headers, true, !params.api_keys.empty())) {
+                    std::cerr << "moeshift: refused a tool call from a page at " << les_header(req.headers, "Origin")
+                              << " (Host " << les_header(req.headers, "Host") << ")\n";
                     return error(403, "Tools can only be called from this server's web chat");
                 }
-                return worker_call(req, method);
+                // checked here: the worker need not check the page again
+                server_http_req forwarded{req.params, req.headers, req.path, req.query_string, req.body, req.files, req.should_stop};
+                for (auto it = forwarded.headers.begin(); it != forwarded.headers.end();) {
+                    it = strcasecmp(it->first.c_str(), "Origin") == 0 ? forwarded.headers.erase(it) : std::next(it);
+                }
+                return worker_call(forwarded, method);
             };
         };
         if (params.ui) {

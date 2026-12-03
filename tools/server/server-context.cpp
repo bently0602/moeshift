@@ -16,6 +16,7 @@
 #include "speculative.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
+#include "../../src/llama-ext.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -2106,6 +2107,48 @@ private:
         return true;
     }
 
+    int32_t reuse_inkling_prefix(server_slot & slot, int32_t n_past) {
+        // An exact match still needs logits from the last prompt token. If it is part
+        // of an image, replay the whole chunk so cache positions stay aligned.
+        if (n_past > 0 && n_past == slot.task->n_tokens()) {
+            n_past = slot.prompt.tokens.chunk_start(n_past - 1);
+        }
+        if (n_past <= 0) {
+            return 0;
+        }
+
+        const auto pos_next = slot.prompt.tokens.pos_next(n_past);
+        const auto attention_start = [this](llama_pos pos) {
+            return n_swa > 0 ? std::max(0, pos - n_swa + 1) : 0;
+        };
+        auto * target = llama_get_memory(ctx_tgt);
+        auto * draft  = llama_get_memory(ctx_dft.get());
+        const auto pos_min = llama_memory_seq_pos_min_attn(target, slot.id);
+
+        // Attention needs the previous window, while the convolution only needs state at the
+        // end of the prefix. A short rollback can use the recurrent snapshots when available.
+        if (pos_min >= 0 && pos_min <= attention_start(pos_next) &&
+                llama_memory_seq_rm(target, slot.id, pos_next, -1) &&
+                llama_memory_seq_rm(draft, slot.id, pos_next, -1)) {
+            return n_past;
+        }
+
+        const auto checkpoint = std::find_if(slot.prompt.checkpoints.rbegin(), slot.prompt.checkpoints.rend(),
+                [&](const auto & entry) {
+                    return entry.n_tokens <= n_past && entry.pos_max < pos_next &&
+                           entry.pos_min >= 0 && entry.pos_min <= attention_start(entry.pos_max + 1);
+                });
+        if (checkpoint == slot.prompt.checkpoints.rend()) {
+            SLT_WRN(slot, "%s", "forcing full prompt re-processing: no usable Inkling context checkpoint\n");
+            return 0;
+        }
+
+        checkpoint->load_tgt(ctx_tgt,       slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        checkpoint->load_dft(ctx_dft.get(), slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        SLT_INF(slot, "restored Inkling context checkpoint at %" PRId64 " tokens\n", checkpoint->n_tokens);
+        return checkpoint->n_tokens;
+    }
+
     // n_tokens_cur: the number of tokens added to the batch for the current slot
     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
         while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
@@ -2996,7 +3039,10 @@ private:
                             // the largest pos_min required for a checkpoint to be useful
                             const auto pos_min_thold = std::max(0, pos_next - n_swa - 1);
 
-                            if (n_past > 0 && n_past <= slot.prompt.n_tokens()) {
+                            if (inkling_expert_streaming) {
+                                n_past = reuse_inkling_prefix(slot, n_past);
+                                pos_next = slot.prompt.tokens.pos_next(n_past);
+                            } else if (n_past > 0 && n_past <= slot.prompt.n_tokens()) {
                                 const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
                                 if (pos_min == -1) {
                                     SLT_ERR(slot, "n_past = %d, slot.prompt.tokens.size() = %d, seq_id = %d, pos_min = %d\n", n_past, (int) slot.prompt.tokens.size(), slot.id, pos_min);
@@ -3081,10 +3127,11 @@ private:
                             }
 
                             {
-                                // erase any checkpoints with pos_max > pos_next
+                                // Inkling restores through pos_max, inclusive, so a checkpoint
+                                // at pos_next contains the first token we are about to recompute.
                                 for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end();) {
                                     const auto & cur = *it;
-                                    if (cur.pos_max > pos_next) {
+                                    if (cur.pos_max > pos_next || (inkling_expert_streaming && cur.pos_max == pos_next)) {
                                         SLT_WRN(slot, "erased invalidated context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_swa = %d, pos_next = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, n_swa, pos_next, (float) cur.size() / 1024 / 1024);
                                         it = slot.prompt.checkpoints.erase(it);
                                     } else {
@@ -3172,11 +3219,18 @@ private:
                     // With one checkpoint and no minimum spacing, the checkpoint near the prompt's
                     // end replaces the one before the user input, so splitting the batch there only
                     // adds a batch.
+                    // For Inkling the extra batch can reread most experts (about 0.6 s at 31 tokens),
+                    // which a short prefix does not save back, so split only after a long one.
+                    static constexpr int32_t n_before_user_min_inkling = 512;
                     const bool n_before_user_known = n_before_user > 0 &&
                         (params_base.n_ctx_checkpoints > 1 || params_base.checkpoint_min_step > 0) &&
-                        (!inkling_expert_streaming || do_checkpoint);
+                        (!inkling_expert_streaming || (do_checkpoint && n_before_user >= n_before_user_min_inkling));
 
                     bool has_mtmd = false;
+
+                    // set when an image fails: the slot is released, so its task is gone and this
+                    // slot must not be touched again in this pass
+                    bool media_failed = false;
 
                     // [路线 A] 图文混合时把整段拼成一个 embedding 批次，一次 decode。
                     // 返回 >0 表示已接管，跳过下面的「逐 chunk 解码」与「逐 token 入批」两个循环。
@@ -3193,8 +3247,8 @@ private:
                         if (res != 0) {
                             SLT_ERR(slot, "failed to process image, res = %d\n", res);
                             send_error(slot, "failed to process image", ERROR_TYPE_SERVER);
-                            slot.release();
-                            continue;
+                            media_failed = true;
+                            break;
                         }
 
                         // A DFlash/DSpark draft keeps its positions consecutive: it takes the image's
@@ -3204,8 +3258,8 @@ private:
                             if (n_media > (int32_t) llama_n_batch(ctx_tgt)) {
                                 SLT_ERR(slot, "an image of %d tokens does not fit one batch of %d\n", n_media, (int) llama_n_batch(ctx_tgt));
                                 send_error(slot, "image too large for the draft model", ERROR_TYPE_SERVER);
-                                slot.release();
-                                continue;
+                                media_failed = true;
+                                break;
                             }
                             llama_batch media = llama_batch_init(n_media, 0, 1);
                             for (int32_t i = 0; i < n_media; ++i) {
@@ -3216,8 +3270,8 @@ private:
                             if (!ok) {
                                 SLT_ERR(slot, "%s", "the draft model failed to take the image positions\n");
                                 send_error(slot, "failed to process image", ERROR_TYPE_SERVER);
-                                slot.release();
-                                continue;
+                                media_failed = true;
+                                break;
                             }
                         }
 
@@ -3243,6 +3297,15 @@ private:
                         }
 
                         has_mtmd = true;
+                    }
+
+                    if (media_failed) {
+                        // The target (and the draft) may hold the image's cells and recurrent state
+                        // while prompt.tokens ends before it, so drop the cached prompt rather than
+                        // reuse a prefix that no longer matches the memory.
+                        slot.release();
+                        slot.prompt_clear(false);
+                        continue;
                     }
 
                     // add prompt tokens for processing in the current batch
@@ -3328,7 +3391,10 @@ private:
                         }
                     }
 
-                    const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
+                    auto * memory = llama_get_memory(ctx_tgt);
+                    const auto pos_min = inkling_expert_streaming
+                        ? llama_memory_seq_pos_min_attn(memory, slot.id)
+                        : llama_memory_seq_pos_min(memory, slot.id);
                     const auto pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
 
                     // checkpoints are created before the current batch is decoded, so

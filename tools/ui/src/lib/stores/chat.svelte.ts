@@ -49,8 +49,10 @@ import type {
 import type {
 	ApiChatMessageData,
 	ApiProcessingState,
+	DatabaseConversation,
 	DatabaseMessage,
-	DatabaseMessageExtra
+	DatabaseMessageExtra,
+	SettingsChatServiceOptions
 } from '$lib/types';
 import { ContinueIntentKind, ErrorDialogType, MessageRole, MessageType } from '$lib/enums';
 
@@ -810,16 +812,6 @@ class ChatStore {
 
 				if (onComplete) onComplete(streamedContent);
 				if (isRouterMode()) modelsStore.fetchRouterModels().catch(console.error);
-				// Pre-encode conversation in KV cache for faster next turn
-				if (config().preEncodeConversation) {
-					this.triggerPreEncode(
-						allMessages,
-						assistantMessage,
-						streamedContent,
-						effectiveModel,
-						!!config().excludeReasoningFromContext
-					);
-				}
 			},
 			onError: async (error: Error) => {
 				this.setStreamingActive(false);
@@ -850,29 +842,43 @@ class ChatStore {
 			}
 		};
 
-		const perChatOverrides = conversationsStore.activeConversation?.mcpServerOverrides;
+		const activeConversation = conversationsStore.activeConversation;
+		const conversation: DatabaseConversation | undefined =
+			activeConversation?.id === convId
+				? activeConversation
+				: conversationsStore.conversations.find(({ id }) => id === convId);
+		const perChatOverrides = conversation?.mcpServerOverrides?.map((override) => ({ ...override }));
 
 		{
+			const requestOptions = {
+				...this.getApiOptions(),
+				...(effectiveModel ? { model: effectiveModel } : {})
+			};
 			const agenticResult = await agenticStore.runAgenticFlow({
 				conversationId: convId,
 				messages: allMessages,
-				options: {
-					...this.getApiOptions(),
-					...(effectiveModel ? { model: effectiveModel } : {})
-				},
+				options: requestOptions,
 				callbacks: streamCallbacks,
 				signal: abortController.signal,
 				perChatOverrides
 			});
 			if (agenticResult.handled) {
 				// Generate LLM based title for new conversations after agentic flow completes
-				if (firstUserMessageContent) {
+				if (firstUserMessageContent && !abortController.signal.aborted) {
 					await this.generateTitleWithLLM(firstUserMessageContent, streamedContent, convId);
 				}
 				// Check if there's a pending steering message to re-send
 				const pending = agenticStore.consumePendingSteeringMessage(convId);
 				if (pending) {
 					await this.sendMessage(pending.content, pending.extras);
+				} else if (
+					agenticResult.completed &&
+					config().preEncodeConversation &&
+					!abortController.signal.aborted &&
+					!this.chatLoadingStates.has(convId)
+				) {
+					const { messages, tools } = agenticResult.completed;
+					void this.triggerPreEncode(messages, { ...requestOptions, tools });
 				}
 				return;
 			}
@@ -1882,11 +1888,8 @@ class ChatStore {
 	}
 
 	private async triggerPreEncode(
-		allMessages: DatabaseMessage[],
-		assistantMessage: DatabaseMessage,
-		assistantContent: string,
-		model?: string | null,
-		excludeReasoning?: boolean
+		messages: ApiChatMessageData[],
+		options: SettingsChatServiceOptions
 	): Promise<void> {
 		this.cancelPreEncode();
 		this.preEncodeAbortController = new AbortController();
@@ -1894,15 +1897,10 @@ class ChatStore {
 		const signal = this.preEncodeAbortController.signal;
 
 		try {
-			const allIdle = await ChatService.areAllSlotsIdle(model, signal);
+			const allIdle = await ChatService.areAllSlotsIdle(options.model, signal);
 			if (!allIdle || signal.aborted) return;
 
-			const messagesWithAssistant: DatabaseMessage[] = [
-				...allMessages,
-				{ ...assistantMessage, content: assistantContent }
-			];
-
-			await ChatService.preEncode(messagesWithAssistant, model, excludeReasoning, signal);
+			await ChatService.preEncode(messages, options, signal);
 		} catch (err) {
 			if (!isAbortError(err)) {
 				console.warn('[ChatStore] Pre-encode failed:', err);

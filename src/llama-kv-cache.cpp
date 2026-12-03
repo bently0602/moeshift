@@ -1989,7 +1989,11 @@ ggml_cgraph * llama_kv_cache::build_graph_shift(llm_graph_result * res, llama_co
 }
 
 void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
-    GGML_UNUSED(flags);
+    // A partial state of one sequence (a context checkpoint) is restored at its last position and
+    // continued from there, re-evaluating at most that position. A sliding-window cache keeps room
+    // for a whole batch besides the window, so cells the window already hides from that position
+    // are never read again: they are not saved (as find_slot treats them as free).
+    const bool trim_swa = (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) && swa_type != LLAMA_SWA_TYPE_NONE && seq_id >= 0;
 
     io.write(&n_stream, sizeof(n_stream));
 
@@ -2000,12 +2004,15 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
 
         const auto & cells = v_cells[s];
 
+        const llama_pos pos_last = trim_swa ? cells.seq_pos_max(seq_id) : -1;
+
         // Count the number of cells with the specified seq_id
         // Find all the ranges of cells with this seq id (or all, when -1)
         uint32_t cell_range_begin = cells.size();
 
         for (uint32_t i = 0; i < cells.size(); ++i) {
-            if (!cells.is_empty(i) && (seq_id == -1 || cells.seq_has(i, seq_id))) {
+            if (!cells.is_empty(i) && (seq_id == -1 || cells.seq_has(i, seq_id)) &&
+                    !(pos_last >= 0 && llama_hparams::is_masked_swa(n_swa, swa_type, cells.pos_get(i), pos_last))) {
                 ++cell_count;
                 if (cell_range_begin == cells.size()) {
                     cell_range_begin = i;

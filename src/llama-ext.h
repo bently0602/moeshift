@@ -89,6 +89,9 @@ LLAMA_API ggml_backend_dev_t llama_model_get_device(const struct llama_model * m
 
 LLAMA_API llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx);
 
+// Earliest retained attention position in a hybrid SWA cache, independent of its recurrent state.
+LLAMA_API llama_pos llama_memory_seq_pos_min_attn(llama_memory_t mem, llama_seq_id seq_id);
+
 //
 // pre-norm embeddings (hidden state before the final output norm)
 //

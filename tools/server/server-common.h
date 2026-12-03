@@ -178,6 +178,9 @@ public:
     // number of tokens with position < max_pos
     size_t size_up_to_pos(llama_pos max_pos) const;
 
+    // Start index of the chunk containing idx, or idx itself for a text token.
+    size_t chunk_start(size_t idx) const;
+
     const mtmd::input_chunk_ptr & find_chunk(size_t idx) const;
 
     void push_back(llama_token tok);

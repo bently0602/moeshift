@@ -1,6 +1,17 @@
 import Foundation
 import Security
 
+enum ChatToolMode: String, Codable, CaseIterable {
+    case readOnly, local, all, automatic
+
+    var appPolicy: String? {
+        switch self {
+        case .readOnly, .local: nil
+        case .all, .automatic: rawValue
+        }
+    }
+}
+
 /// What the user chose. Saved as settings.json (mode 0600, since it holds the API key) in
 /// ~/Library/Application Support/MoEShift/<alias>/.
 public struct AppSettings: Codable, Equatable {
@@ -34,9 +45,7 @@ public struct AppSettings: Codable, Equatable {
     /// Whether the engine loads the spec's vision encoder, so requests may include images. Off by
     /// default: the encoder is downloaded when this is turned on and costs memory only while on.
     public var imageInput: Bool = false
-    /// Whether the web chat's tools may also run shell commands and write or edit files (the profile
-    /// turns on only the read-only ones: read and search files, date and time). Off by default.
-    public var chatWriteTools: Bool = false
+    var chatToolMode: ChatToolMode = .readOnly
 
     /// The built-in tools that change things, added to the profile's read-only ones.
     public static let writeTools = ["exec_shell_command", "write_file", "edit_file", "apply_diff"]
@@ -61,16 +70,18 @@ public struct AppSettings: Codable, Equatable {
             lowBudget: nil,
             mediumBudget: nil,
             highBudget: nil,
-            webChat: true,
-            imageInput: false,
-            chatWriteTools: false)
+            webChat: true)
     }
 
     /// The key the engine requires, or nil when it requires none.
     var engineAPIKey: String? { shareOnNetwork && requireAPIKey ? apiKey : nil }
+
+    var canUseChatTools: Bool { webChat && (!shareOnNetwork || requireAPIKey) }
 }
 
 extension AppSettings {
+    private enum LegacyToolKey: String, CodingKey { case chatWriteTools }
+
     /// Settings saved before requireAPIKey existed still load, with the key required; settings saved
     /// before contextSize, the thinking budgets, webChat, imageInput or chatWriteTools existed load with
     /// the defaults.
@@ -90,7 +101,10 @@ extension AppSettings {
         highBudget = try c.decodeIfPresent(Int.self, forKey: .highBudget)
         webChat = try c.decodeIfPresent(Bool.self, forKey: .webChat) ?? true
         imageInput = try c.decodeIfPresent(Bool.self, forKey: .imageInput) ?? false
-        chatWriteTools = try c.decodeIfPresent(Bool.self, forKey: .chatWriteTools) ?? false
+        let legacy = try decoder.container(keyedBy: LegacyToolKey.self)
+        let writesAllowed = try legacy.decodeIfPresent(Bool.self, forKey: .chatWriteTools) ?? false
+        chatToolMode = try c.decodeIfPresent(ChatToolMode.self, forKey: .chatToolMode)
+            ?? (writesAllowed ? .local : .readOnly)
     }
 }
 
@@ -282,9 +296,9 @@ enum ConfigWriter {
         }
         // The web chat's tools: none without the web chat or when anyone on the network could call
         // them (the engine enforces this too); the shell and file-changing ones only when allowed.
-        if !settings.webChat || (settings.shareOnNetwork && !settings.requireAPIKey) {
+        if !settings.canUseChatTools {
             args["tools"] = nil
-        } else if settings.chatWriteTools {
+        } else if settings.chatToolMode == .local {
             let readOnly = (args["tools"] as? String ?? "").split(separator: ",").map(String.init)
             args["tools"] = (readOnly + AppSettings.writeTools).joined(separator: ",")
         }
@@ -305,6 +319,7 @@ enum ConfigWriter {
             "models": [spec.alias: profile],
             "web-chat": settings.webChat,
         ]
+        if settings.canUseChatTools, let policy = settings.chatToolMode.appPolicy { config["chat-tools"] = policy }
         if let key = settings.engineAPIKey { config["api-key"] = key }
         else if settings.shareOnNetwork { config["no-api-key"] = true }
         let out = try JSONSerialization.data(withJSONObject: config, options: [.prettyPrinted, .sortedKeys])
