@@ -194,6 +194,11 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
             // partial rollback via per-token snapshot index (bounded by n_rs_seq)
             if (0 < p0 && p0 <= cell.pos && p1 > cell.pos) {
                 const llama_pos rollback = cell.pos - (p0 - 1);
+                // A QSA-only draft uses the hybrid sequence metadata without any recurrent tensors.
+                if (ctxs_bufs.empty()) {
+                    cell.pos = p0 - 1;
+                    return true;
+                }
                 if (rollback >= 1 && rollback <= (llama_pos) n_rs_seq &&
                         (size_t) seq_id < rs_valid.size() && rollback <= (llama_pos) rs_valid[seq_id]) {
                     set_rs_idx(seq_id, (uint32_t) rollback);

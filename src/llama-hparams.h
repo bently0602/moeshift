@@ -228,6 +228,12 @@ struct llama_hparams {
 
     // DSpark drafts whose recurrent Markov head also reads a mix of the target features of the last
     // committed token (dflash.has_markov_context, Inkling2)
+    uint32_t dflash_block_size = 0;
+    uint32_t dflash_conv_kernel_size = 0;
+    uint32_t dflash_conv_group_size = 0;
+    uint32_t dflash_selector_rank = 0;
+    uint32_t dflash_selector_top_k = 0;
+    bool dflash_softcap_post = false;
     bool dspark_f_rnn = false;
 
     // output embedding dimension (0 = use n_embd)

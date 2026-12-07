@@ -5574,6 +5574,702 @@ agent workloads, long contexts.
 Scripts and results: `/Volumes/Data/moeshift-scratch/ink-ds/run/` (`mix.sh`, `run.sh`, `req-mix/`,
 `cfg-d1.json`, `cfg-d2.json`, `cfg-a*.json`, `out/*-{1,2,3,s1,s2,b1,b2,g1}-tasks/`).
 
+## Qwen4-35B-A3B (uncommitted)
+
+Qwen4-35B-A3B (released 2026-12-03) uses Flash Next's architecture, `qwen4exp`: 40 layers, 256
+experts with 8 used, hyper-connections, the sparse-attention indexer and one PLE layer with an
+11.5 GB n-gram table. llama.cpp added it in
+[ggml-org/llama.cpp#33626](https://github.com/ggml-org/llama.cpp/pull/33626). Tested with
+unsloth/Qwen4-35B-A3B-GGUF UD-Q4_K_XL (revision `85a51187`, 24.7 GB plus the 11.5 GB table shard,
+SHA-256 checked); prepared, it is 20 GB of experts and a 13 GB stripped GGUF, which holds the table.
+
+**Changes.** Three things in these files stopped Flash Next's loader:
+
+- **Merged weights.** The converter now writes weights that read the same input as one tensor:
+  `attn_qkv_gate` ([qkv | gate]), `ssm_beta_alpha` and `hc_{attn,ffn}_down_inject` (the
+  hyper-connection down projection and the 4 inject rows). The loader reads the merged tensor and
+  makes the two weights views of its rows, so the graph is unchanged (two matmuls where llama.cpp
+  now does one and splits the result).
+- **An appended prediction block** (block 40, `nextn_predict_layers` 1), which Flash Next ships as a
+  separate file and the loader refused. It is now skipped: the model is the first 40 blocks, and the
+  block's tensors (also its experts, extracted with the rest) are counted as unused.
+- **The `qwen4` tokenizer**, the Qwen3.5 pre-tokenizer with whole-word lookup (`ignore_merges`), as
+  in llama.cpp.
+
+Chat parsing needed no change: llama.cpp's Qwen4 tests (compact `<think>…</think>` with no
+newlines, the `tool` role, single and parallel tool calls, thinking off, JSON after thinking) pass
+with the generic parser, and are now in `tests/test-chat.cpp` with the template.
+
+**Against llama.cpp** (`74e7f44`, the same GGUF, experts on the CPU, `-fa on`), greedy with thinking
+off, top-5 log-probabilities: five of six short questions gave the same tokens; the sixth parted at a
+near-tie (" (" against " is", 0.70 and 0.50 apart). Two prompts of 3,649 and 7,264 tokens (past the
+indexer's 2,048-token budget) parted at near-ties after 6 and 10 tokens (margins 0.07/0.05 and
+0.02/0.19). The largest difference in a chosen token's log-probability before a split was 0.14 (short)
+and 0.36 (long). Flash Next Coder against llama.cpp, the same six questions in an earlier run: 0.19,
+and the same parting on the blood-donor question. Prompt token counts were the same.
+
+**Same output for the other models:** Flash Next (prepared on the Data drive for this; six short and
+two long greedy prompts) and Inkling (six short) gave byte-identical results, log-probabilities
+included, with the build before and after.
+
+**38-prompt test** ([inkling_vs_coder.md](inkling_vs_coder.md)), Flash Next's app profile with the
+model changed and no `hc-type` (the hyper-connection weights are Q8_0 already): n-gram drafting,
+`q8_0` cache, 131,072 context, effort `medium` (the Qwen4 template has no medium level, so the model
+sees its default, high). This run predates native MTP; the Qwen4 profile now drafts with the
+model's prediction head ([below](#qwen4-native-mtp)):
+
+| | Qwen4 Q4_K_XL | Inkling (ISTA IQ3_S) | Flash Next |
+|---|---:|---:|---:|
+| Facts | 12/12 | 12/12 | 12/12 |
+| Code (Python, SQL, JS) | 6/9 | 9/9 | 8/9 |
+| Tool calls | 3/3 | 3/3 | 3/3 |
+| Tokens, all 38 | 43,600 | 24,129 | 67,092 |
+| Time | 1,123 s | 614 s | 3,041 s |
+| Median generation | 39.8 tok/s | 38.7 tok/s | 23.0 tok/s |
+| Median time to first token | 0.48 s | 0.60 s | 2.02 s |
+| Drafted tokens accepted | 90% | 74% | 89% |
+| Peak footprint / system rise | 9.1 / 10.7 GB | 11.0 / 12.8 GB | 10.4 / 12.8 GB |
+| Internal SSD reads | 228 GB | 12 GB | 6.7 TB |
+
+The three failed Python responses contained a variable read before its `nonlocal` assignment
+(the same mistake Inkling's Q4_K_XL made), a Roman-numeral check that rejects "IV", and a wrong
+interval merge. Qwen4 decides how long to think: a sentence for prompts it finds simple ("Simple
+task. Write the functions with validation."); the 4,096-token thinking budget cut its reasoning on
+two open-ended prompts (of the Lisbon plan, the poem and the design question), none of the code tasks.
+Flash Next in the same run: 7 cut, among them four code tasks. Its 20 GB of
+experts are over a third of memory, so prefill streams them past the file cache (as Flash Next), hence
+the SSD reads. Swap did not grow during the run (1.23 GB before, from the llama.cpp reference runs
+earlier, 1.18 GB after).
+
+Not tested in this run: other quantizations, the prediction block (MTP) for drafting, reasoning
+efforts other than the template's default, contexts past 7,264 tokens, a Mac app. The sections
+below cover each of these. Still not tested: the vision encoder (`mmproj`), and quality beyond the
+38 prompts, the single Roman-numeral coding task and the perplexity samples.
+Scripts and results: `/Volumes/Data/moeshift-scratch/qwen4/` (`get.sh`, `prep.sh`, `ask.py`, `long.py`,
+`cmp.py`, `cfg-*.json`, `*-q4.json`, `*-long.json`, `fn-*.json`, `ink-*.json`) and
+`/Volumes/Data/moeshift-scratch/ab-coder-ink/` (`config-qwen4.json`, `out2/qwen4.*`).
+
+### Qwen4 reasoning effort
+
+Before the effort fix, the server applied the budget for `low` or `xhigh` but left the Qwen4
+template at its default instruction, `Reasoning effort is set to high.` (The default budget for both
+high and xhigh is unlimited.) The server now forwards the native effort to this template and maps
+`max` to `xhigh`. Medium keeps the native high instruction and the configured medium budget. An
+explicit template kwarg still wins.
+
+Using the Roman-numeral coding prompt, the renderer linked against the previous `common/chat.cpp`
+and the fixed renderer produced identical prompt bytes for Qwen4 at medium and high. The bytes
+changed at low, xhigh and max. For Flash Next IQ3_XXS, Flash Next Coder IQ1_M, Inkling IQ3_S and Qwen3.6 Q6_K_XL,
+the embedded templates produced identical bytes before and after at all five levels.
+Flash Next's embedded template defaults to an explicit xhigh instruction. Its benchmark medium
+setting applies a 4,096-token server budget while keeping that instruction.
+
+On that task Qwen3.6 UD-Q6_K_XL passed the executable Roman-numeral grader at all three seeds
+(2, 3 and 5). The responses finished naturally in 2,652, 2,675 and 2,702 tokens with the model's
+F16 KV cache, a 4,096-token thinking budget, an 8,192-token completion limit and drafting disabled.
+Sampling used temperature 0.8, top-k 40, top-p 0.95, min-p 0 and repeat penalty 1.0.
+
+### Qwen4 coding comparison on the internal SSD
+
+The Qwen4 UD-Q4_K_XL GGUF and prepared experts came from the same two original shards. The
+internal copies were SHA-256 checked against the external files. Both engines rendered the same
+365-byte, 96-token Roman-numeral prompt (SHA-256
+`6e166931492b774b6bd86124f8da5e7411d04d5136e052e7de7a972c97a7aab8`). Each request used high
+effort, a 12,288-token context, an 8,192-token completion limit and a fresh prompt evaluation.
+Sampling used top-k 40, top-p 0.95 and temperature 0.8, in that order, at seeds 2, 3 and 5.
+
+| Engine, KV cache, drafting off | Passed | Completion tokens at seeds 2 / 3 / 5 |
+|---|---:|---:|
+| MoEShift, Q8_0 | 3/3 | 1,186 / 1,256 / 1,003 |
+| MoEShift, F16 | 3/3 | 2,430 / 2,005 / 3,197 |
+| llama.cpp `74e7f44`, Q8_0, CPU experts | 1/3 | 2,209 / 1,254 / 2,391 |
+
+The grader executes the delivered code and checks round trips for every integer from 1 through
+3,999. On the reference engine seed 3 raised `KeyError: 'I'`; seed 5 completed its own round-trip
+check but then asserted that `MMMD` (3,500) should be rejected. Both MoEShift cache formats passed
+all three times. This single coding task gives no measured quality reason to change Qwen4's KV
+cache default.
+
+The seeds were selected because all three failed on this task in the earlier nine-task sample.
+Replaying the original 131,072-context benchmark profile with n-gram drafting, medium effort and
+the original request (`min_p=0`, GGUF sampling defaults temperature 1.0 and top-k 20) reproduced
+all three earlier answers and reasoning byte for byte. Disabling only drafting raised the score
+from 0/3 to 2/3 (seeds 3 and 5 passed). Seed 2 produced the same 703 tokens and still failed.
+
+With the controlled settings above and Q8 KV, enabling n-gram drafting changed 3/3 to 2/3;
+seed 3 rejected `IV`. With drafting off, switching from high to the fixed xhigh instruction
+kept the score at 3/3 and increased total completion tokens from 3,445 to 7,189. The old
+top-level xhigh request rendered the same prompt and used the same unlimited budget as high.
+These scores describe one previously failing task and three selected seeds. The sampling,
+context and cache reuse settings also differ between the original profile and the controlled run.
+
+### Flash Next expert storage during the precision comparison
+
+The same Flash Next IQ3_XXS model with Q8_0 hyper-connection weights ran the duration parser
+and LRU-cache prompts in that order on USB and then on the internal SSD. Both runs used seed
+1, medium effort and the same worker settings. The answer and reasoning strings were
+byte-identical on each pair. Times include prompt processing and generation.
+
+| Task | Completion tokens | USB decode | Internal decode | USB request | Internal request |
+|---|---:|---:|---:|---:|---:|
+| Duration parser | 4,551 | 4.59 tok/s | 24.59 tok/s | 1,050.32 s | 188.68 s |
+| LRU cache | 598 | 3.62 tok/s | 23.79 tok/s | 200.96 s | 27.64 s |
+
+The two requests together took 1,251.28 s on USB and 216.32 s on the internal SSD (5.78×).
+The precision comparison retained the four completed USB answers and resumed the remaining
+requests internally. Its pass counts use each task and seed once.
+
+### Flash Next BF16 versus Q8_0 hyper-connection weights
+
+The installed Mac app config uses Q8_0 for both the hyper-connection weights and the ordinary KV
+cache, one-token n-gram drafting and medium reasoning effort. The comparison changed only
+`hc-type` between arms. Both used Q8_0 KV, the same GGUF and prepared experts, the same nine
+Python, SQL and JavaScript prompts at seeds 1 and 2, a 24,576-token context, a 4,096-token
+thinking budget and an 8,192-token output limit. Requests set temperature 0.8, top-k 40, top-p
+0.95, min-p 0 and repeat penalty 1.0. The original 38-prompt test used server-default sampling.
+
+| Hyper-connection weights | Seed 1 | Seed 2 | Total | Completion-limit stops |
+|---|---:|---:|---:|---:|
+| Q8_0 | 6/9 | 7/9 | 13/18 | 4 |
+| BF16 | 7/9 | 7/9 | 14/18 | 3 |
+
+BF16 recovered JavaScript deep equality at seed 1 and the duration parser at seed 2. Q8_0
+passed the expression evaluator at seed 2, where BF16 exhausted the completion limit. The
+other 15 paired grades agreed. Scoring the saved Python code under both Python 3.9 and 3.14
+gave the same pass counts. With one net pass on these nine tasks, retain the existing Q8_0
+default and its measured 564 MB memory saving. This comparison covers converting the four
+hyper-connection projections of Flash Next; Qwen4 already stores its corresponding weights in Q8_0.
+
+### Flash Next thinking budget on JavaScript deep equality
+
+With Q8_0 hyper-connection weights, the deep-equality task failed at both seeds under the
+8,192-token completion limit. We raised the completion limit to 16,384 and compared medium
+effort (4,096 thinking tokens) with high effort (unlimited thinking). The embedded template
+rendered the same 862-byte prompt for both settings, including the same xhigh instruction.
+
+| Thinking budget | Passed | Completion tokens, seeds 1 / 2 | Finish | Elapsed seconds, seeds 1 / 2 |
+|---|---:|---:|---|---:|
+| 4,096 | 0/2 | 16,384 / 16,384 | length / length | 683 / 675 |
+| Unlimited | 0/2 | 16,384 / 16,384 | length / length | 688 / 716 |
+
+With the cap, seed 1 produced a JavaScript fragment with an illegal top-level return, and seed 2
+produced no JavaScript block. Both continued deliberating after the reasoning field closed.
+Without the cap, both returned empty answer fields after using the entire allowance in reasoning.
+Each uncapped reasoning string began with the entire reasoning string from the corresponding capped
+run. Giving Flash Next more output space or removing the thinking cap did not recover this task.
+The uncapped runs shared the machine with external-drive model preparation for the regression check,
+so their elapsed times describe those runs only.
+
+### Regression checks and raw results
+
+Two workers linked with the same inference objects and the previous or fixed chat renderer
+served a Spanish translation (effort none) and a Python binary-search request (medium), greedy
+with a 128-token limit and the repository model profiles. Assistant message bodies, token
+counts and finish reasons matched on all ten pairs across Inkling, Flash Next, Flash Next
+Coder, Qwen3.6 and Qwen4. All code requests and Inkling's translation reached the limit, so
+agreement on those cases covers the first 128 tokens. `test-chat` passed, including Qwen4
+effort mapping, budget mapping and explicit template-kwarg precedence.
+
+For the Roman-numeral prompt, four timed blocks per build of 100 template applications
+(alternating before/after order) gave median render times within 0.06 ms on each embedded
+template. The greedy regression run did not control disk cache warmth for an end-to-end
+speed comparison.
+
+Raw responses, scores for both Python versions, worker logs, render hashes, timings and
+the benchmark scripts are under `/Volumes/Data/moeshift-scratch/qwen4/quality-review/`.
+`scores.json` links each grade to its source JSONL row by SHA-256. Repeated storage-speed
+controls have their own label and do not enter the quality counts.
+
+### Qwen4 native MTP
+
+The Qwen4 profile selected `draft-mtp` with one proposal and two verification rows when this was
+measured; it now proposes two, with the updated prediction head
+([below](#qwen4-mtp-update-of-december-7)). The
+UD-Q4_K_XL target and prepared experts on the internal SSD supply the head, including the
+528 MiB block 40 expert file. The target retains its Q8_0 attention cache. The draft uses
+the target's full 8,192-value pre-normalization residual and keeps its attention and
+indexer history separately.
+
+On the 36 GB M5 Max, four greedy chat requests used the 131,072-token profile, fresh
+prompt evaluations, reasoning disabled, and a 64-token output limit. Measured decode rates
+in tokens per second on the same build:
+
+| Prompt | Input / output tokens | Draft off | N-gram | Native MTP | Accepted / proposed |
+|---|---:|---:|---:|---:|---:|
+| Binary search in Python | 44 / 64 | 25.8 | 25.9 | 43.6 | 29 / 33 |
+| Translate a thank-you into Spanish | 38 / 12 | 25.0 | 24.6 | 36.2 | 6 / 6 |
+| Continue the Fibonacci sequence | 51 / 38 | 27.1 | 27.1 | 46.4 | 19 / 19 |
+| Summarize an excerpt of the hybrid-memory implementation | 1,440 / 64 | 27.1 | 26.9 | 50.4 | 30 / 32 |
+
+**These rates overstate MTP.** The requests asked for token log-probabilities, which the server
+computed only for tokens it generated itself, not for accepted drafts. Undrafted and n-gram
+decoding paid that cost on nearly every token, MTP on about half. Without log-probabilities MTP
+is 10% faster than undrafted on Q6 and 20% on Q4
+([below](#qwen4-mtp-checks-that-match-undrafted-decoding)). The server now returns
+log-probabilities for accepted drafts too.
+
+Across the four requests, MTP generated 45.8 tok/s against 26.4 with n-gram, weighted by
+elapsed decode time. Prompt processing took 3.00 s total with MTP and 2.69 s with n-gram.
+Peak worker footprint was 5.93 GiB with MTP, 5.00 GiB with n-gram, and 4.94 GiB with
+drafting off. The longest prompt actually evaluated was 1,440 tokens.
+
+**Greedy output changed.** Drafting off reproduced all 178 token IDs from the previous
+undrafted build. N-gram also reproduced all 178 in this sample. MTP matched 177, including
+the continuation after rejected proposals on the Python task. On the source excerpt,
+token 55 was “ splits” with MTP and “ splitting” with serial decode. All subsequent IDs
+matched. Forcing the exact-row Metal mat-vec kernel did not restore agreement on that
+prompt. A two-token draft with three verification rows also diverged on the Python prompt.
+The cause and the fix are in the
+[next section](#qwen4-mtp-checks-that-match-undrafted-decoding).
+
+On the controlled Roman-numeral coding task above, native MTP passed seeds 2 and 3 and
+failed the assertions at seed 5 (1,767 / 964 / 1,230 completion tokens). The same grader
+and sampling settings previously gave n-gram 2/3 and drafting off 3/3. This measures
+one task at three seeds. Select `spec-type: none` to reproduce the serial baseline.
+
+The Qwen4 checkpoint rollback test fed two different tokens at the rejected position, removed
+that position, and replayed the same token. Every resulting vocabulary logit agreed within
+1e-5. Saving and restoring rolled-back state also passed. This exercises rejection independently
+of the greedy comparison, which uses differently shaped target batches.
+
+Inkling, Flash Next, Flash Next Coder and Qwen3.6 matched the previous build on both the
+translation and binary-search regression prompts (128-token limit). Cold external-drive
+timings varied substantially. In two warmed repeats on the 40-token binary-search check,
+Inkling generated 44.1–45.4 tok/s before and 43.8–44.5 after, and Flash Next Coder
+generated 33.0–33.3 before and 32.7–33.1 after.
+
+### Qwen4 MTP checks that match undrafted decoding
+
+MTP's checks now produce exactly the text of undrafted decoding. Measured 2026-12-06.
+
+**Cause.** The rejected-token logic was correct. The 2-row check computed slightly different
+numbers from a 1-row step, and the Q8_0 attention cache amplified the difference. Before
+quantizing V, Qwen4 rotates it in blocks of 64 values. One token gives the rotation 8 columns,
+which run on the full-precision mat-vec. A 2-token check gives 16, which crosses into the
+matrix-matrix kernel that first rounds its input to half precision. The small-batch mat-vec
+kernels for 2 to 8 rows also add in a different order. Rounding into Q8_0 at the full-attention
+layers turned these 1e-4-sized differences into log-probability shifts of up to 0.5 nats over
+40 layers. A dump of the attention inputs located the difference. With an F16 cache the
+mismatch was about the same.
+
+**Fix, two parts, neither sufficient alone:**
+
+- `llama_mul_mat_hadamard` takes `per_token`. Qwen4exp's decode-phase graphs rotate V as one
+  batch per token, so each token's rows run on the kernel a single token gets. Prefill and
+  single-token decode build the same graph as before.
+- The Qwen4 profile sets `GGML_METAL_MV_EXACT_ROWS=1`, as Inkling's does.
+
+The test fed the same 60 prose tokens to 2-row checks and to 1-row steps. Mean KL divergence
+between the two, at the first / second check row:
+
+| Configuration | Mean KL | Largest log-probability gap in the top 20 |
+|---|---:|---:|
+| Previous | 3e-5 / 4e-5 | 0.35 |
+| Exact rows only | 7e-4 / 4e-4 | 0.49 |
+| Per-token rotation only | 4.7e-4 / 2.6e-4 | 0.46 |
+| Both | about 1e-8 | 0.0000 |
+| Qwen3.6 with its profile, for reference | 5e-9 | 0.002 |
+
+**Speed, memory and output.** Eight greedy chat prompts (code, translation, sequence, a
+1,440-token source excerpt, explanation, SQL, list, email), reasoning effort none, 128-token
+cap, no log-probabilities, the 131,072-token profile, experts on the internal SSD. Each cell
+shows two rounds; the second ran in reverse order. Previous is the same tree without per-token
+rotation, run without exact rows.
+
+| Quant, mode | Previous tok/s | Current tok/s | Peak worker GiB (both) | Accepted / proposed, previous → current |
+|---|---:|---:|---:|---:|
+| Q6, undrafted | 33.3 / 33.4 | 33.4 / 33.5 | 6.30 | — |
+| Q6, MTP | 36.4 / 36.6 | 36.9 / 36.8 | 7.60 | 343/383 → 344/390 |
+| Q6, DFlash2 (one round) | 30.9 | 31.3 | 7.53 → 7.49 | 301/424 → 301/434 |
+| Q4, undrafted | 37.0¹ / 38.8 | 38.3 / 39.1 | 5.58 | — |
+| Q4, MTP | 47.8 / 48.3 | 46.7 / 46.8 | 6.59 | 341/368 → 359/432 |
+
+¹ The first previous-build round read 37 GiB from the SSD, the others about 18.5 GiB.
+
+- **Agreement with undrafted output** went from 3/8 to 8/8 for Q6 MTP, 5/8 to 8/8 for
+  Q4 MTP and 3/8 to 8/8 for Q6 DFlash2, identical in both rounds.
+- **Undrafted output changed** on 4 of 8 prompts for each quant. Exact rows also changes
+  undrafted decoding, presumably through the expert products of short prompts, where an expert
+  gets 2 to 8 rows. The first differences are near-tie word choices ("the air (the atmosphere)
+  all around us" against "the air around us (the atmosphere)"). Q4's current answers total
+  797 tokens against 711, because two answers reach the cap instead of stopping.
+- **Speed.** Q6 is within 1.5% in every mode. Q4 MTP is 2.7% slower, with the same caveat:
+  its text differs, and more of its drafts were rejected. Q4 undrafted is not slower. Memory
+  is unchanged.
+- **MTP gain over undrafted** without log-probabilities: 10% on Q6 (36.9 against 33.5) and
+  21% on Q4 (46.8 against 38.7). DFlash2 on Q6 is 7% slower than undrafted.
+
+**Quality.** The Roman-numeral coding task from the
+[coding comparison](#qwen4-coding-comparison-on-the-internal-ssd), sampled, 8,192-token cap,
+graded by the executable checker. Answers passing:
+
+| Quant, mode | Seeds | Previous | Current |
+|---|---|---:|---:|
+| Q6, MTP | 1–9 | 6/9 | 9/9 |
+| Q4, MTP | 1–9 | 8/9 | 6/9 |
+| Q4, undrafted | 2, 3, 5 | 3/3 | 1/3 |
+
+The previous build reproduced its earlier MTP answers at seeds 2, 3 and 5 exactly. Any change in the
+numbers sends the sampler down a different path, so each answer is a fresh draw. The Q6 and Q4
+changes run in opposite directions, and neither is significant (Fisher exact p = 0.21 and
+0.58). The current build gave identical answers at all three seeds with Q4 MTP and Q4
+undrafted, even when sampling. Q4's failures are a wrong function name and a validator that
+rejects LVIII. This is one task, and the comparison shows no measurable quality change in
+either direction.
+
+**Other models.** Only the Qwen4 profile sets exact rows. Per-token rotation also runs for
+Flash Next and the Coder, whose caches are quantized. On the translation and binary-search
+prompts (128-token cap, greedy, own profiles), the Coder matched the previous build on both.
+Flash Next matched on translation. On binary search, its drafted answer changed from character
+457 and now equals its undrafted answer, which the previous build's did not.
+Two warmed workers per build ran the 40-token binary-search check. Both builds returned the same
+text. Flash Next ran at 32.7 / 31.8 tok/s on the previous build and 32.5 / 32.2 on the current
+one. The Coder ran at 32.2 / 32.3 and 32.5 / 32.4.
+Inkling and Qwen3.6 do not build this graph.
+
+**Log-probabilities for accepted drafts.** These used to come back as 0.0 in every drafting
+mode. The server now takes each accepted token's pre-sampling probabilities from the check row
+the token was sampled from. Post-sampling probabilities (`post_sampling_probs`) remain
+unavailable for drafted tokens. Response text is unaffected.
+
+Scripts and raw results are under `/Volumes/Data/moeshift-scratch/qwen4/exactrows/` and
+`/Volumes/Data/moeshift-scratch/qwen4/batchdiff/`.
+
+### Qwen4 DFlash2 and app drafting modes
+
+The Qwen4 app on port 8084 offers Undrafted, Built-in MTP (default), and DFlash2. DFlash2
+uses the 431,124,512-byte Q8_0 checkpoint from `foobarbif/Qwen4-35B-A3B-DFlash2-GGUF`,
+revision `968bfc9877f4b31a46abe753342e83eb85fb830d`. All three passed the bundled app's
+start, inference and stop test. The DFlash2 download and checksum path also passed from a
+prepared model folder without the checkpoint.
+
+The four greedy prompts from the MTP comparison above used the same Q8_0 target cache,
+131,072-token context limit, 4,096 MiB prompt-cache budget and 64-token output cap.
+Both drafters proposed one token at a time. Decode speed is total generated tokens divided
+by total decode time. The largest prompt processed was 1,440 tokens.
+
+| Mode | Decode tok/s | Accepted / proposed | Greedy tokens matching undrafted | Peak worker GiB |
+|---|---:|---:|---:|---:|
+| Undrafted | 26.1 | — | 178/178 | 4.94 |
+| Built-in MTP | 42.1 | 84/90 | 177/178 | 5.93 |
+| DFlash2 | 34.0 | 70/104 | 177/178 | 6.12 |
+
+These requests also asked for log-probabilities, which favours both drafters over undrafted
+decoding. With the per-token rotation and exact rows, both drafters match undrafted output
+([measurements](#qwen4-mtp-checks-that-match-undrafted-decoding)).
+
+Both drafters produced the same responses, including the single difference from undrafted at
+token 55 on the source excerpt. The separate Qwen4 recurrent-state rollback test passed.
+On the sampled Roman-numeral coding task, DFlash2 returned the same final code as built-in
+MTP at all three seeds. Both passed seeds 2 and 3 and failed seed 5. Undrafted passed all
+three in the earlier run.
+
+With a 4,096-token context limit, DFlash2 generated 30.7 tok/s with one proposal and
+31.8 tok/s with two proposals, three verification rows and nine protected slots. The wider
+check also diverged from the undrafted Python answer at token 53. The app uses one proposal.
+
+All four existing profiles reproduced the earlier translation and binary-search answers.
+Warmed decode rates on two repeats of the 40-token binary-search check were as follows.
+
+| Model | Earlier build, tok/s | DFlash2 build, tok/s |
+|---|---:|---:|
+| Inkling | 43.8 / 44.5 | 43.9 / 44.6 |
+| Flash Next | 32.7 / 32.9 | 33.0 / 32.6 |
+| Flash Next Coder | 33.1 / 32.7 | 33.3 / 32.9 |
+| Qwen3.6 | 64.2 / 64.3 | 64.4 / 64.6 |
+
+### Qwen4 and Inkling context and worker memory
+
+Measured 2026-12-05 on the 36 GiB M5 Max with the 131,072-token app profiles. Each request
+started a fresh worker, with Q8_0 attention caches, no reused prompt and the usual drafting mode
+(Qwen4 native MTP or Inkling n-gram plus DSpark). Qwen4 streamed its prepared experts from the
+internal SSD. Inkling used its prepared files on the external USB volume. The timings include
+these storage and file-cache conditions. Each cell is a single run.
+
+The first three documents were identical for both models, including three access codes planted
+at 2%, 50% and 95% of the source text and a request for a summary. The final Qwen4 request used
+a longer source document to match Inkling’s approximately 125k occupied tokens. Each request used
+greedy decoding, effort none and a 512-token output ceiling. Token counts include chat formatting.
+Memory is the macOS physical footprint of the worker in GiB. Peak is the process lifetime
+high-water mark, including loading and prompt processing. After is sampled immediately after the
+reply. System-wide swap usage was sampled every two seconds.
+
+| Document | Model | Input tokens | Prompt seconds | Prompt tok/s | Decode tok/s | Loaded GiB | Peak GiB | After GiB | Codes in final answer / reasoning |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Short | Qwen4 | 857 | 3.4 | 254 | 40.1 | 4.99 | 5.48 | 5.48 | 3 / 0 |
+| Short | Inkling | 1,057 | 23.7 | 45 | 38.5 | 4.08 | 6.35 | 6.35 | 0 / 3 |
+| Medium | Qwen4 | 24,181 | 25.2 | 961 | 37.6 | 4.99 | 7.85 | 6.57 | 3 / 0 |
+| Medium | Inkling | 32,282 | 50.7 | 637 | 35.0 | 4.08 | 8.29 | 7.76 | 0 / 3 |
+| Long | Qwen4 | 96,531 | 167.8 | 575 | 32.7 | 4.99 | 12.61 | 8.11 | 3 / 0 |
+| Long | Inkling | 125,398 | 328.8 | 381 | 25.8 | 4.08 | 10.50 | 9.10 | 0 / 3 |
+| Extended | Qwen4 | 124,916 | 250.7 | 498 | 31.5 | 4.99 | 14.33 | 8.62 | 3 / 0 |
+
+Largest sampled increase in system-wide swap usage during any individual run was 0.0 MiB.
+The recall check only counts the three literal codes in each output channel. It does not grade the summaries.
+
+### Qwen4 UD-Q8_K_XL trial with native MTP
+
+Both prepared Unsloth quants ran from the internal SSD with one built-in MTP proposal and Q8_0
+KV. The prepared Q8 copy occupies about 58 GiB. This trial used a separate launcher in the Q8
+model folder (web chat on port 8085). The Qwen4 app now offers Q4, Q6 and Q8 on port 8084 and
+defaults to Q6 (see the next section).
+
+| Measurement | UD-Q4_K_XL | UD-Q8_K_XL |
+|---|---:|---:|
+| Four greedy prompts, aggregate decode tok/s (same session) | 35.3 | 19.7 |
+| Peak worker GiB on those prompts | 5.93 | 9.68 |
+| 24,181-token source document, prompt seconds | 25.2 | 27.5 |
+| Same document, decode tok/s | 37.6 | 24.6 |
+| Same document, peak worker GiB | 7.85 | 11.17 |
+| Sampled Roman-numeral coding task, seeds passing | 2/3 | 3/3 |
+
+Both models returned all three planted codes on the 24k document. Q8's sampled system swap usage
+did not rise on that run. Q4's document and Roman-numeral results are from the preceding controlled
+runs with the same inputs and settings. Q8 passed seeds 2, 3 and 5 on the executable grader,
+including the seed Q4 failed. This is one coding problem. The earlier 2,048-token-chunk perplexity
+runs measured code at 1.4271 for Q4 and 1.4153 for Q8, and prose at 2.5469 and 2.5334 respectively.
+
+### Qwen4 UD-Q6_K_XL comparison
+
+Unsloth revision `85a51187` provides a 30.45 GB Q6 weight shard and the same 21.76 GB
+n-gram shard as Q8 (identical SHA-256). The prepared Q6 model occupies about 49 GiB on
+the internal SSD. This comparison used a separate launcher on port 8086. The Qwen4 app defaults
+to Q6 and offers Q4 and Q8 under **Quantization**.
+
+| Measurement | UD-Q4_K_XL | UD-Q6_K_XL | UD-Q8_K_XL |
+|---|---:|---:|---:|
+| Four short prompts, aggregate decode tok/s | 34.9 | 29.0 | 20.4 |
+| Short prompts, peak worker GiB | 5.97 | 6.97 | 9.68 |
+| 24,181-token document, prompt seconds | 25.2 | 25.7 | 27.5 |
+| Same document, decode tok/s | 37.6 | 34.2 | 24.6 |
+| Same document, peak worker GiB | 7.85 | 8.64 | 11.17 |
+| Roman-numeral coding task, seeds passing | 2/3 | 2/3 | 3/3 |
+| Code perplexity | 1.4271 | 1.4186 | 1.4153 |
+| Prose perplexity | 2.5469 | 2.5415 | 2.5334 |
+
+All three short-prompt runs used the same build in this session with native MTP, Q8_0 KV
+and experts on the internal SSD. The document, coding and perplexity columns reuse the
+previous Q4 and Q8 runs with the same respective inputs and settings. All three quants
+returned the three planted codes in their final answer. Q6 passed coding seeds 2 and 3
+and rejected the valid numeral VII at seed 5. Perplexity used fourteen 2,048-token chunks
+per corpus. Lower values indicate better next-token prediction on those samples.
+
+### Qwen4 Q6 short-context attention experiment
+
+Qwen4 can skip scoring, ranking and mask construction when every padded KV cell fits
+within the indexer's selection budget. The prototype still wrote raw and pooled keys.
+A graph trace confirmed the bypass at 1,536 cells and ordinary sparse selection at
+2,816. The experiment used the Q6 app profile with native MTP and internal-SSD experts.
+
+| Workload | Previous build, tok/s | Prototype, tok/s |
+|---|---:|---:|
+| Four short prompts, warm aggregate | 35.47, 35.11 | 35.66, 35.61 |
+| 512-token Python coding answer | 44.89, 44.84 | 45.32, 45.45 |
+| 2,025-token prompt plus 64 output tokens, crossing the cutoff | 41.43, 41.02 | 40.72, 40.74 |
+| 2,200-token prompt plus 64 output tokens | 48.55, 48.30 | 48.42, 48.33 |
+
+The two runs per build used fresh workers in baseline/prototype/prototype/baseline
+order. Each six-prompt round was repeated three times per worker, with the first round
+excluded from warm timings. Generated token bytes and returned token log probabilities
+matched across builds on all six prompts and on the 512-token answer. A two-turn source
+discussion reused 1,398 cached tokens on its follow-up and matched with both native MTP
+and drafting disabled. The native MTP run rejected 8 and 11 proposals on its two turns.
+
+Two greedy smoke prompts also matched for Qwen4 Q4, Inkling, Flash Next, Flash Next
+Coder and Qwen 3.6. Single cold-worker timings for those models varied too widely to
+establish speed parity. The roughly 0.13 s saved on the 512-token Q6 answer and the
+slightly slower cutoff-crossing run did not justify enabling the prototype by default.
+The experimental patch, binaries, responses and timings are in
+`/Volumes/Data/moeshift-scratch/qwen4/qsa-short-58nJav/`.
+
+### Qwen4 ISTA GSQ-RCO IQ3_S against Unsloth Q6 and Q4, and Inkling
+
+Measured 2026-12-06. `ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF` (revision `07427053`) holds four
+per-tensor mixed-precision builds: IQ2_S, Q2_K_XL, IQ3_XXS and IQ3_S. The test used the largest,
+IQ3_S, at 3.50 bits per weight. Its experts are mostly IQ3_S with some IQ3_XXS, IQ2 and IQ1_M
+tensors. The token embedding is BF16. The 16.6 GB shard 1 had SHA-256 `8f6eca99…`. ISTA's Q8_0
+n-gram table is byte-identical to Unsloth's UD-Q6_K_XL and UD-Q8_K_XL shard 2 (`537fac73…`), so
+the test reused that file. ISTA measured its benchmark results with the BF16 table, whose header
+differs from Unsloth's BF16 engram file. Five sampled 1 MB ranges of the two tables matched.
+
+Prepared on the internal SSD, IQ3_S is 13 GB of experts plus a 23 GB stripped GGUF. It loaded
+and drafted with its MTP head without changes.
+
+Every run used the current build and the app profiles. Qwen4 ran with native MTP and exact rows.
+Inkling ran with n-gram plus DSpark drafting from the Data drive. Inkling's model, 10.8 GB,
+stays in the file cache after warm-up. The three Qwen4 copies were on the internal SSD.
+
+| | ISTA IQ3_S | UD-Q6_K_XL | UD-Q4_K_XL | Inkling (ISTA IQ3_S) |
+|---|---:|---:|---:|---:|
+| Eight short prompts, undrafted tok/s¹ | 41.8 / 39.9 | 34.3 / 34.3 | 37.4 / 39.3 | 34.8 / 34.9 |
+| Same, drafted tok/s¹ | 51.3 / 53.2 | 40.5 / 40.3 | 48.9 / 49.2 | 38.3 / 38.3 |
+| Same, peak worker GiB, undrafted / drafted | 5.26 / 6.18 | 6.33 / 7.60 | 5.58 / 6.59 | 6.01 / 6.67 |
+| Long document, input tokens² | 24,181 | 24,181 | 24,181 | 32,282 |
+| Same, prompt seconds | 25.3 | 26.1 | 25.6 | 50.9 |
+| Same, decode tok/s | 38.9 | 33.2 | 37.5 | 33.4 |
+| Same, peak worker GiB | 7.56 | 8.64 | 7.85 | 8.29 |
+| Same, planted codes in answer / reasoning | 3 / 0 | 3 / 0 | 3 / 0 | 0 / 3³ |
+| Roman-numeral task, seeds 1–9 passing⁴ | 7/9 | 9/9 | 6/9 | 9/9 |
+| 38 prompts: facts / code / tool calls | 12/12, 7/9, 3/3 | 12/12, 8/9, 3/3 | 12/12, 7/9, 3/3 | 12/12, 9/9, 3/3 |
+| 38 prompts: tokens, time | 47,867, 1,185 s | 50,049, 1,353 s | 43,637, 968 s | 24,129, 608 s |
+| 38 prompts: median tok/s, median prompt s | 47.7, 0.37 | 38.5, 0.89 | 47.3, 0.57 | 39.6, 0.56 |
+| 38 prompts: drafts accepted | 77% | 77% | 77% | 77% |
+| 38 prompts: peak footprint / system rise GB | 9.5 / 11.8 | 11.2 / 12.8 | 10.0 / 13.0 | 10.3 / 10.9 |
+| 38 prompts: internal SSD reads | 14 GB | 1.82 TB | 414 GB | 0.1 GB⁵ |
+| Code perplexity | 1.4690 | 1.4186 | 1.4271 | — |
+| Prose perplexity | 2.6141 | 2.5415 | 2.5469 | — |
+
+¹ Two fresh workers each, in reverse order. Greedy, effort none, 128-token cap, no
+log-probabilities. Qwen4 answers ran 714 to 797 tokens in total; Inkling's eight ran 1,024.
+Q6 drafted at 36.9 tok/s in this morning's run, so differences between sessions are larger than
+those within one.
+² The same document. Inkling's tokenizer yields 33% more tokens.
+³ Inkling spent the 512-token cap on reasoning, as in the earlier run.
+⁴ Sampled, effort high, the same request for all four. Q6 and Q4 come from the
+[exact-row check](#qwen4-mtp-checks-that-match-undrafted-decoding) with the same build. Inkling
+used 1,874–5,847 tokens per answer, the Qwen4 quants mostly 600–3,200.
+⁵ Inkling read from the Data drive, which this counter does not cover.
+
+Perplexity used the same fourteen 2,048-token chunks. Tokenizers differ, so Inkling's figure is
+not comparable. IQ3_S is 3.5% higher than Q6 on code and 2.9% higher on prose. Q4 is 0.6% and
+0.2% higher than Q6.
+
+The 38-prompt failures were all different tasks:
+
+- IQ3_S: the duration parser accepted `1d2h2m3s`, and the LRU cache failed an assertion.
+- Q6: the expression evaluator mishandled `-+-3`.
+- Q4: Roman numerals rejected "III", and the interval merge was wrong.
+
+Inkling returned the same text as its earlier 38-prompt run on all 38 prompts (24,129 tokens).
+
+**Reading.** IQ3_S is the fastest and lightest Qwen4 copy here. It decodes 25–30% faster than
+Q6 and 5–8% faster than Q4, peaks 1.4 GiB lower than Q6, and reads about 1/130 of Q6's SSD
+volume. Its experts fit the file cache. Its perplexity is clearly higher. On the graded tasks it
+sits between Q4 and Q6, but with one task at nine seeds and nine code prompts, none of the
+differences is significant. Inkling solved every graded task, with half the 38-prompt tokens
+and time of any Qwen4 copy, but decodes about 25% slower than IQ3_S.
+
+Not tested: ISTA's recommended BF16 n-gram table, the vision encoder, ISTA's smaller builds, and
+contexts beyond 24k tokens. Scripts and results are in `/Volumes/Data/moeshift-scratch/qwen4/ista/`,
+`/Volumes/Data/moeshift-scratch/qwen4/exactrows/` (`iq3s-*`, `ink-*`, `roman-*`) and
+`/Volumes/Data/moeshift-scratch/ab-coder-ink/out-{qwen4-iq3s,qwen4-q6,qwen4-q4,ink-now}/`.
+
+### OpenCode sessions: Inkling, Qwen4 IQ3_S and Q6
+
+Measured 2026-12-06 with OpenCode 2.4.2 and `opencode run --standalone --auto`. OpenCode's system
+prompt and tool definitions take about 10,200 tokens. Each model ran its app profile behind the
+router, and each task started from a fresh copy of a small Python project: three modules and a
+`unittest` suite. OpenCode ran in a sandbox that allowed writes only to the project and its own
+state, with network limited to localhost. Grading used the project's suite (including tests the
+model wrote) plus hidden tests the model never saw.
+
+- **Fix:** "the suite fails; fix the code, not the tests". Four bugs were planted.
+- **CLI:** add `python3 -m inventory --file PATH` with `add`, `sell`, `list`, `low` and `export`
+  commands, given exact output and error formats, plus tests.
+
+| | Inkling | Qwen4 IQ3_S | Qwen4 Q6 |
+|---|---:|---:|---:|
+| Fix: wall time, requests | 76 s, 9 | 68 s, 5 | 111 s, 7 |
+| Fix: suite / hidden tests | pass / pass | pass / pass | pass / pass |
+| CLI: wall time, requests | 333 s, 9 | 355 s, 11 | 315 s, 9 |
+| CLI: suite (tests run) / hidden tests | pass (27) / pass | pass (27) / **fail** | pass (23) / pass |
+| CLI: output tokens | 12,689 | 12,442 | 9,356 |
+| Peak worker footprint | 8.6 GB | 8.3 GB | 9.2 GB |
+
+All three left the visible tests unchanged. IQ3_S's CLI built the `Item` directly instead of
+through `parse_item`, so `add y -1 1` stored a negative quantity and exited 0. The spec required
+StockError and ValueError to be reported, but did not name negative quantities. Inkling and Q6
+reused `parse_item` and rejected it. This is one session per model and task, so the wall times
+show their scale, not a ranking.
+
+**Engine fix this needed.** Every OpenCode request failed with "JSON schema conversion failed:
+Pattern must start with '^' and end with '$'". One OpenCode tool schema has an unanchored regex
+(`^ses`). As upstream llama.cpp now does, `common/json-schema-to-grammar.cpp` turns a pattern
+without both anchors into an unconstrained string, with a warning. `test-json-schema-to-grammar`
+passes.
+
+The project, hidden tests, sandbox profile, runner (`vibe.py`), session logs and graded
+results are in `/Volumes/Data/moeshift-scratch/vibe/`.
+
+### Qwen4 MTP update of December 7
+
+On 2026-12-07 Qwen released new weights for Qwen4-35B-A3B's prediction head, and Unsloth and
+ISTA-DASLab republished their files with it. Only block 40 changed: shard 1 of every quant has the
+same size, and each publisher ships an in-place patch that checks SHA-256 before and after (Unsloth
+0.59 GB of UD-Q4_K_XL, 0.92 GB of UD-Q6_K_XL; ISTA 0.49 GB of each build). The n-gram shards did not
+change; ISTA moved theirs to `ngram/`. Inkling, Flash Next, Flash Next Coder, Qwen3.6 and the draft
+models did not change. Unsloth's benchmark (B200, Q4_K_XL, three proposals) shows acceptance of the
+first proposal 0.87 → 0.85, the second 0.49 → 0.68 and the third 0.16 → 0.54.
+
+**Files.** Copies of the original shard 1 of UD-Q4_K_XL, UD-Q6_K_XL and ISTA IQ3_S were patched
+(Unsloth's `graft_mtp.py` ported to the standard library, ISTA's `patch_mtp.py`); each result matched
+the Hub's new SHA-256. They were prepared on `/Volumes/Data`. Against the earlier preparations, only
+`experts/layer_040.bin`, the manifest and 36–60 MiB of the stripped GGUF differed, so the new folders
+on the internal SSD were made as APFS clones of the old ones with only those bytes written
+(0.46–0.86 GiB per quant) and every file checked by SHA-256.
+
+**Row limit.** Three proposals need 4-row checks, two need 3. The profile's 12-slot window plus 8
+prefetch slots holds 20 experts per layer, and Qwen4 routes 8 per row, so the engine capped checks
+at 2 rows (`decode-rows: 2 (requested 3, narrowest window 20 slots, 8 experts per row)`) and
+proposals at one. The 2- and 3-proposal runs widened the window to 16 and 24 slots.
+
+**Speed, acceptance and output.** The eight greedy prompts of the
+[exact-check measurement](#qwen4-mtp-checks-that-match-undrafted-decoding) (effort none, 128-token
+cap, no log-probabilities, the 131,072-token profile, experts on the internal SSD), two rounds in
+opposite order, generation tok/s per round. "Tokens per check" is generated tokens divided by
+target steps. "= undrafted" counts answers identical to undrafted decoding of the same files.
+
+| Quant, MTP head, proposals | tok/s | Peak GiB | Accepted / proposed | Tokens per check | = undrafted |
+|---|---:|---:|---:|---:|---:|
+| Q6 undrafted | 35.0 / 34.1 | 6.30 | — | 1.00 | — |
+| Q6 old, 1 | 38.3 / 39.5 | 7.60 | 688/780 (88%) | 1.87 | 8/8 |
+| Q6 old, 2 | 38.5 / 38.5 | 8.05 | 826/1284 (64%) | 2.26 | 8/8 |
+| Q6 old, 3 | 36.5 / 36.6 | 8.89 | 896/1830 (49%) | 2.43 | 3/8 |
+| Q6 new, 1 | 38.2 / 38.5 | 7.60 | 666/800 (83%) | 1.82 | 8/8 |
+| Q6 new, 1, window 16 | 38.5 / 38.7 | 7.99 | 666/800 (83%) | 1.82 | 8/8 |
+| **Q6 new, 2** | **40.8 / 41.0** | 8.05 | 874/1202 (73%) | 2.44 | 8/8 |
+| Q6 new, 3 | 43.2 / 42.3 | 8.89 | 994/1556 (64%) | 2.88 | 3/8 |
+| Q4 undrafted | 38.6 / 36.7 | 5.58 | — | 1.00 | — |
+| Q4 old, 1 | 45.8 / 48.2 | 6.59 | 718/864 (83%) | 1.82 | 8/8 |
+| Q4 old, 2 | 46.8 / 46.7 | 6.96 | 882/1392 (63%) | 2.24 | 8/8 |
+| Q4 old, 3 | 42.4 / 42.7 | 7.65 | 840/1776 (47%) | 2.38 | 4/8 |
+| Q4 new, 1 | 48.1 / 47.8 | 6.59 | 718/864 (83%) | 1.82 | 8/8 |
+| **Q4 new, 2** | **50.7 / 49.3** | 6.96 | 928/1308 (71%) | 2.39 | 8/8 |
+| Q4 new, 3 | 50.9 / 48.9 | 7.65 | 950/1480 (64%) | 2.90 | 4/8 |
+| IQ3_S undrafted | 36.8 / 37.8 | 5.24 | — | 1.00 | — |
+| IQ3_S old, 1 | 47.9 / 49.0 | 6.14 | 642/770 (83%) | 1.82 | 8/8 |
+| IQ3_S new, 1 | 50.7 / 49.7 | 6.14 | 644/774 (83%) | 1.82 | 8/8 |
+| IQ3_S new, 2 | 49.3 / 49.3 | 6.39 | 842/1140 (74%) | 2.44 | 8/8 |
+| IQ3_S new, 3 | 50.9 / 51.4 | 6.84 | 922/1462 (63%) | 2.84 | 5/8 |
+
+- **The new head pays off only with more proposals.** With one proposal it is as fast as the old
+  head (Q6 accepted 83% against 88%). With two, Q6 gains 5% (40.9 against 38.9 tok/s for the
+  previous profile) and Q4 6% (50.0 against 47.0); with the old head two proposals gained nothing.
+- **Three proposals are not exact.** 4-row checks changed 3–5 of the 8 answers with either head,
+  while 2- and 3-row checks matched all 8 in both rounds. Not investigated; the exact-row switch
+  already covers mat-vecs of up to 8 rows, so another kernel changes path at 4 rows. Q6 would gain
+  another 5% (42.8 tok/s), Q4 and IQ3_S about nothing.
+- **Memory.** The wider window costs 0.45 GiB on Q6 (8.05 against 7.60 GiB peak), 0.37 on Q4.
+  Window 16 alone, with one proposal, changed no speed.
+- **IQ3_S** gains nothing from two proposals (49.3 against 50.2 with one); it is not an app quant.
+- **Undrafted output** of the new files equals the old files' on all 8 prompts in both rounds:
+  the main weights did not change.
+- **Not measured:** Q8 (its files were not patched; the profile serves it with two proposals, and
+  its old head gave Q6 no gain and no loss with two), long outputs, thinking, sampling.
+
+**Change.** The Qwen4 profile now proposes two tokens (`spec-draft-n-max: 2`,
+`LLAMA_MOE_DECODE_ROWS: 3`, `LLAMA_MOE_DECODE_WINDOW: 16`). Through the profile itself, Q6 gave
+41.2 tok/s and Q4 49.7, against 34.1 and 36.7 undrafted, with all 8 answers equal to undrafted.
+The Qwen4 app pins Unsloth's revision `400b9113` and the new shard-1 hashes, and keeps DFlash2 and
+undrafted mode at one proposal in 2-row checks with the 12-slot window. Folders prepared before
+December 7 keep the old head; with the new profile they run as fast as before (Q6 38.5, Q4 46.7
+tok/s). The app does not patch them. On this Mac the Q4 and Q6 folders were switched to the new
+head; the old files are in `~/.moeshift/models/qwen4-35b-a3b-ud-q{4,6}-k-xl-mtp1206/`.
+
+Scripts and results: `/Volumes/Data/moeshift-scratch/mtpupd/` (`graft.py`, `prep.sh`,
+`clonepatch.py`, `run.sh`, `analyze.py`) and the JSON in
+`/Volumes/Data/moeshift-scratch/qwen4/exactrows/` (`*-after-*-m1.json`, `-m2`, `-final`).
+
 ## Not tested
 
 - Prompt lengths other than 313–6,060 and 12,121 tokens (see the P1 and P2

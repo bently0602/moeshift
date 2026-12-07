@@ -11,13 +11,19 @@ configuration contains a profile for each tested model.
 
 | GGUF architecture | Tested model | Model-specific graph |
 |---|---|---|
-| `qwen4exp` | Qwen 3.8 Flash Next | Hybrid attention, hyper-connections, sparse-attention indexer and optional PLE |
+| `qwen4exp` | Qwen 3.8 Flash Next, Qwen4-35B-A3B | Hybrid attention, hyper-connections, sparse-attention indexer and optional PLE |
 | `qwen35moe` | Qwen3.6-35B-A3B | Hybrid attention with standard residual connections and RMS normalization |
 | `inkling2_loop` | Inkling 2 Mini | Block attention residuals, relative-position attention, short convolutions and a three-pass loop |
 
 The three architectures share expert loading, mixed-quantization prefill banks, adaptive phase
 changes, protected decode caching and Metal resident/missing execution.
-Appended Qwen3.6 MTP blocks are excluded from main-model expert scheduling.
+The Qwen3.6 and Qwen4 target graphs exclude appended MTP blocks from main-model expert scheduling.
+With `draft-mtp`, Qwen4 loads block 40 and gives it a separate attention and indexer cache. Its
+experts stay resident while the first 40 blocks continue to stream experts through LES. The head
+reads all four target residual streams before the final mixer and uses the target embedding and
+output weights. Qwen4 files merge some
+weights that read the same input (`attn_qkv_gate`, `ssm_beta_alpha`, `hc_*_down_inject`); they load
+as one tensor each, with the separate weights as views of its rows, so the graph is Flash Next's.
 Inkling uses 48 successive layer visits over 24 physical blocks. The repeated
 visits share source weights and decode windows. Each visit keeps its own KV
 cache and convolution state.

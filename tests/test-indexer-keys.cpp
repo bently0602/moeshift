@@ -25,7 +25,7 @@ int main() {
     hp.n_head_arr.fill(1);
     hp.n_head_kv_arr.fill(1);
     hp.n_embd_head_k_full = hp.n_embd_head_v_full = 32;
-    llama_kv_cache full(*model, hp, GGML_TYPE_F32, GGML_TYPE_F32, false, false, true,
+    llama_kv_cache full(*model, hp, GGML_TYPE_BF16, GGML_TYPE_BF16, false, false, true,
             8192, 1, 1, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr);
     llama_memory_hybrid_idx memory(*model, GGML_TYPE_F32, GGML_TYPE_F32, false,
             8192, 1, 0, LLAMA_SWA_TYPE_NONE, GGML_TYPE_F32, GGML_TYPE_F32, 1,
@@ -41,11 +41,32 @@ int main() {
     slot.strm = {0};
     slot.idxs[0] = {0};
     auto * keys = indexer->get_k(ctx.get(), 0, 2048, slot);
-    std::vector<float> expected(ggml_nelements(keys), 0.25f), actual(expected.size());
+    std::vector<uint16_t> expected(ggml_nelements(keys), ggml_fp32_to_bf16(0.25f).bits), actual(expected.size());
     ggml_backend_tensor_set(keys, expected.data(), 0, ggml_nbytes(keys));
     check(indexer->ensure_capacity(4097) && full.ensure_capacity(4097));
     check(bytes(*indexer) * 2 == bytes(full));
     keys = indexer->get_k(ctx.get(), 0, 2048, slot);
-    ggml_backend_tensor_get(keys, actual.data(), 0, actual.size()*sizeof(float));
+    ggml_backend_tensor_get(keys, actual.data(), 0, ggml_nbytes(keys));
     check(actual == expected);
+
+    // A Qwen4 MTP step advances only the sequence position in the recurrent wrapper.
+    // Discard two draft positions, then reuse the first rejected position.
+    auto * positions = memory.get_mem_recr();
+    llama_ubatch step{};
+    llama_pos pos = 0;
+    llama_seq_id seq = 0;
+    llama_seq_id * seq_ptr = &seq;
+    int32_t count = 1;
+    step.b_equal_seqs = step.n_seqs = step.n_tokens = step.n_seq_tokens = 1;
+    step.pos = &pos;
+    step.n_seq_id = &count;
+    step.seq_id = &seq_ptr;
+    for (; pos <= 2; ++pos) {
+        check(positions->find_slot(step));
+    }
+    check(memory.seq_rm(0, 1, -1));
+    check(positions->seq_pos_max(0) == 0);
+    pos = 1;
+    check(positions->find_slot(step));
+    check(positions->seq_pos_max(0) == 1);
 }

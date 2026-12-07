@@ -35,6 +35,44 @@ static bool decode_one(llama_context * ctx, llama_token tok, llama_pos pos) {
     return ok;
 }
 
+// Changing a rejected token must not affect the logits after replay. Keep the
+// verification batch shape fixed so differences in batched kernels cancel out.
+static bool check_rejected_token(llama_context * ctx, const std::vector<llama_token> & tokens, int n_vocab) {
+    const llama_pos pos = (llama_pos) tokens.size() - 2;
+    std::vector<float> reference;
+    for (llama_token rejected : { tokens.back(), (tokens.back() + 1) % n_vocab }) {
+        llama_memory_clear(llama_get_memory(ctx), true);
+        if (pos > 0 && !decode_tokens(ctx, tokens, pos)) {
+            return false;
+        }
+        auto batch = llama_batch_init(2, 0, 1);
+        common_batch_add(batch, tokens[pos], pos, { 0 }, true);
+        common_batch_add(batch, rejected, pos + 1, { 0 }, true);
+        const bool ok = llama_decode(ctx, batch) == 0;
+        llama_batch_free(batch);
+        if (!ok || !llama_memory_seq_rm(llama_get_memory(ctx), 0, pos + 1, -1) ||
+                !decode_one(ctx, tokens.back(), pos + 1)) {
+            return false;
+        }
+        const float * logits = llama_get_logits_ith(ctx, 0);
+        if (!logits) {
+            return false;
+        }
+        if (reference.empty()) {
+            reference.assign(logits, logits + n_vocab);
+        } else {
+            for (int i = 0; i < n_vocab; ++i) {
+                if (!(std::fabs(reference[i] - logits[i]) <= 1e-5f)) {
+                    fprintf(stderr, "rejected token changed replay logit %d (%g vs %g)\n", i, reference[i], logits[i]);
+                    return false;
+                }
+            }
+        }
+    }
+    llama_memory_clear(llama_get_memory(ctx), true);
+    return true;
+}
+
 int main(int argc, char ** argv) {
     std::setlocale(LC_NUMERIC, "C");
 
@@ -91,6 +129,10 @@ int main(int argc, char ** argv) {
     const uint32_t    n_tokens = tokens.size();
     const llama_token last_tok = tokens.back();
     const llama_pos   last_pos = (llama_pos) n_tokens - 2;
+
+    if (!check_rejected_token(ctx_src, tokens, n_vocab)) {
+        return 1;
+    }
 
     // Decode the full prompt on the source, then roll back the last position.
     // Rollback leaves the recurrent memory in a snapshot state (rs_idx != 0).

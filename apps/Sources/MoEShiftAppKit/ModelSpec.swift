@@ -44,6 +44,64 @@ public struct ModelSpec: Sendable {
     /// The vision encoder for image input, downloaded when the user turns image input on, or nil.
     public var vision: PinnedFile? = nil
 
+    public var dflash2: PinnedFile? = nil
+
+    var quant: Qwen4Quant?
+    var profileAlias: String { quant == nil ? alias : "qwen4-35b-a3b-ud-q4-k-xl" }
+    var defaultFolder: String {
+        let name = quant.map { "qwen4-35b-a3b-ud-\($0.rawValue.lowercased())-k-xl" } ?? alias
+        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".moeshift/models/\(name)").path
+    }
+
+    public static let qwen4 = qwen4Model(.q6)
+
+    static func qwen4Model(_ quant: Qwen4Quant) -> ModelSpec {
+        let level = quant.rawValue
+        let stem = "Qwen4-35B-A3B-UD-\(level)_K_XL"
+        let first: (Int64, String)
+        let experts: Int64
+        switch quant {
+        case .q4:
+            first = (24_719_106_144, "df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6")
+            experts = 21_944_598_528
+        case .q6:
+            first = (30_450_999_392, "106ea147064cf7844dd3c078c294542cdf71280bb71cd9fed33a3cfebbf41f33")
+            experts = 27_279_753_216
+        case .q8:
+            first = (40_530_169_952, "30782cc438e6bf541166a1794252426276413fcb038ad1acd742ebc543011ee8")
+            experts = 35_836_133_376
+        }
+        let files = [
+            ModelFile(remotePath: "UD-\(level)_K_XL/\(stem)-00001-of-00002.gguf",
+                      size: first.0, sha256: first.1),
+            ModelFile(remotePath: "UD-\(level)_K_XL/\(stem)-00002-of-00002.gguf",
+                      size: quant == .q4 ? 11_520_258_240 : 21_760_487_616,
+                      sha256: quant == .q4 ? "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+                                           : "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"),
+        ]
+        return ModelSpec(
+            alias: "qwen4",
+            displayName: "Qwen4-35B-A3B",
+            repo: "unsloth/Qwen4-35B-A3B-GGUF",
+            files: files,
+            expertBytes: experts,
+            strippedName: "\(stem)-les.gguf",
+            defaultPort: 8084,
+            tagline: "unsloth UD-\(level)_K_XL",
+            defaultReasoningEffort: "high",
+            // Dec 7, 2026: Qwen's updated MTP layer (block 40 only; shard 2, the n-gram table, unchanged).
+            // Its second and third drafted tokens are accepted far more often, which the profile's
+            // two-token drafts need (MACM5MAX36GB.md, Qwen4 MTP update of December 7).
+            revision: "400b9113d44de8dfb8541a690aebbeaf8f597d3b",
+            dflash2: PinnedFile(
+                repo: "foobarbif/Qwen4-35B-A3B-DFlash2-GGUF",
+                revision: "968bfc9877f4b31a46abe753342e83eb85fb830d",
+                file: ModelFile(remotePath: "dflash2-Qwen4-35B-A3B-Q8_0.gguf",
+                                size: 431_124_512,
+                                sha256: "1e439e77bc50babc765e0797434f5b30856005e05d64ad2ce21759bc5409704a")),
+            quant: quant)
+    }
+
     public var downloadBytes: Int64 { files.reduce(0) { $0 + $1.size } }
     /// Approximate size of the stripped GGUF: everything but the experts.
     public var strippedBytes: Int64 { downloadBytes - expertBytes }
@@ -150,4 +208,8 @@ public struct ModelSpec: Sendable {
             file: ModelFile(remotePath: "mmproj-Inkling-2-Mini-BF16.gguf",
                             size: 641_806_176,
                             sha256: "4f8608d079a581c585b502b456630d935066e2382c53aa4b2aef0a231505b4ba")))
+}
+
+enum Qwen4Quant: String, Codable, CaseIterable {
+    case q4 = "Q4", q6 = "Q6", q8 = "Q8"
 }

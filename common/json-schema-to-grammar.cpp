@@ -346,9 +346,11 @@ private:
     }
 
     std::string _visit_pattern(const std::string & pattern, const std::string & name) {
-        if (!(pattern.front() == '^' && pattern.back() == '$')) {
-            _errors.push_back("Pattern must start with '^' and end with '$'");
-            return "";
+        if (pattern.length() < 2 || pattern.front() != '^' || pattern.back() != '$') {
+            // as in llama.cpp since 2026-11: a pattern without both anchors (OpenCode's tool schemas
+            // have some) is not enforced; the value may be any string
+            _warnings.push_back("pattern " + pattern + " is not anchored with '^' and '$', accepting any string");
+            return _add_rule(name, _add_primitive("string", PRIMITIVE_RULES.at("string")));
         }
         std::string sub_pattern = pattern.substr(1, pattern.length() - 2);
         std::unordered_map<std::string, std::string> sub_rule_ids;

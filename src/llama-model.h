@@ -256,6 +256,10 @@ struct llama_layer {
     struct ggml_tensor * attn_k_norm_b   = nullptr;
 
     // per-layer context K/V from mixed target features (Inkling2 DSpark draft)
+    struct ggml_tensor * dflash_attn_conv_base = nullptr;
+    struct ggml_tensor * dflash_attn_conv_proj = nullptr;
+    struct ggml_tensor * dflash_ffn_conv_base = nullptr;
+    struct ggml_tensor * dflash_ffn_conv_proj = nullptr;
     struct ggml_tensor * dflash_ctx_mix         = nullptr;
     struct ggml_tensor * dflash_ctx_norm        = nullptr;
     struct ggml_tensor * dflash_wk_ctx          = nullptr;
@@ -620,6 +624,9 @@ struct llama_model {
     struct ggml_tensor * d2t = nullptr;  // draft to target vocabulary mapping
 
     // dspark
+    struct ggml_tensor * dflash_selector_prev = nullptr;
+    struct ggml_tensor * dflash_selector_next = nullptr;
+    struct ggml_tensor * dflash_selector_hidden = nullptr;
     struct ggml_tensor * dspark_markov_w1   = nullptr;
     struct ggml_tensor * dspark_markov_w2   = nullptr;
     struct ggml_tensor * dspark_conf_proj   = nullptr;

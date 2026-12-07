@@ -68,12 +68,17 @@ static bool can_reuse_kq_mask(
 ggml_tensor * llama_mul_mat_hadamard(
         ggml_context * ctx,
         ggml_tensor * cur,
-        ggml_tensor * rot) {
+        ggml_tensor * rot,
+        bool per_token) {
     const auto n = rot->ne[0];
 
     ggml_tensor * res;
 
-    if (!ggml_is_contiguous(cur)) {
+    if (per_token) {
+        const int64_t n_tok = cur->ne[2]*cur->ne[3];
+        const int64_t rows  = ggml_nelements(cur)/(n*n_tok);
+        res = ggml_is_contiguous(cur) ? ggml_reshape_3d(ctx, cur, n, rows, n_tok) : ggml_cont_3d(ctx, cur, n, rows, n_tok);
+    } else if (!ggml_is_contiguous(cur)) {
         res = ggml_cont_2d   (ctx, cur, n, ggml_nelements(cur)/n);
     } else {
         res = ggml_reshape_2d(ctx, cur, n, ggml_nelements(cur)/n);

@@ -154,7 +154,7 @@ final class Engine: ObservableObject {
     }
 
     /// Stops the engine and shows `message` once it has exited.
-    private func fail(_ message: String) {
+    func fail(_ message: String) {
         guard let process, process.isRunning else {
             state = .failed(message)
             return

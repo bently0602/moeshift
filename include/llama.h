@@ -334,6 +334,7 @@ extern "C" {
         bool no_host;         // bypass host buffer allowing extra buffers to be used
         bool no_alloc;        // only load metadata and simulate memory allocations
         bool partial_load;    // allow loading with fewer tensors than in the GGUF (e.g. TTS model with extra tensors)
+        bool load_qwen4_mtp;  // load the optional prediction block from the target GGUF
     };
 
     struct llama_sampler_seq_config {

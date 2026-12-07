@@ -1,6 +1,6 @@
 # MoEShift apps
 
-Four small Mac apps, one per model. Each downloads and prepares its model, then starts and stops
+Five small Mac apps, one per model. Each downloads and prepares its model, then starts and stops
 the engine with the settings measured on a Mac Studio with M5 Max and 36 GB
 ([measurements](../MACM5MAX36GB.md)):
 
@@ -10,6 +10,17 @@ the engine with the settings measured on a Mac Studio with M5 Max and 36 GB
 | MoEShift A3B | Qwen3.6 35B A3B, unsloth UD-Q6_K_XL, with a DSpark draft model | 32.4 GB | 32.4 GB | 8081 |
 | MoEShift Flash Next Coder | Qwen 3.8 Flash Next Coder, ISTA-DASLab GSQ-RCO, 256 of 512 experts | 58.4 GB | 58.4 GB | 8082 |
 | MoEShift Inkling | Inkling 2 Mini, ISTA-DASLab GSQ-RCO IQ3_S, with a DSpark draft model | 11.8 GB | 11.8 GB | 8083 |
+| MoEShift Qwen4 | Qwen4-35B-A3B, unsloth UD-Q6_K_XL by default | 52.2 GB | 52.2 GB | 8084 |
+
+Qwen4 starts with **Q6** selected. Choose Q4, Q6, or Q8 under **Quantization** while the
+engine is stopped or during setup. The app remembers the choice, finds existing prepared files
+and downloads only the selected quant when you click **Download and Prepare**. All three use
+the model ID `qwen4` on port 8084 by default.
+
+In the Qwen4 app, stop the engine, choose **Drafting**, then click **Start**. **Undrafted**
+generates one target token at a time. **Built-in MTP** uses the prediction head in the model
+and is the default; it proposes up to two tokens per step. **DFlash2** downloads its pinned 431 MB checkpoint into the model folder
+on first use. Both drafting modes ask Qwen4 to verify each proposal.
 
 Flash Next Coder is Flash Next with half of its routed experts removed, chosen by ISTA-DASLab for
 code, agentic tool use and vision; other tasks are weaker by design, so for general use pick Flash
@@ -60,7 +71,7 @@ needed. From the repository root:
 apps/build.sh
 ```
 
-This builds the engine (`scripts/build-moeshift.sh`), then the four apps into `build/apps/`. Each app
+This builds the engine (`scripts/build-moeshift.sh`), then the five apps into `build/apps/`. Each app
 bundle contains the `moeshift` binary and a copy of [configs/moeshift.json](../configs/moeshift.json),
 the tuned profiles. The engine is built for the Mac that builds it (`GGML_NATIVE`), and the apps
 are signed ad hoc, for that Mac only. Open them from `build/apps/` or copy them to `/Applications`.

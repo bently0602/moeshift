@@ -37,7 +37,7 @@ llama_context::llama_context(
         const llama_model & model,
               llama_context_params params) :
     model(model),
-    moe_slots(model.moe_slot_bank_enabled() ? std::make_unique<llama_moe_slot_runtime>(model) : nullptr),
+    moe_slots(model.moe_slot_bank_enabled() && !(model.arch == LLM_ARCH_QWEN4EXP && params.ctx_type == LLAMA_CONTEXT_TYPE_MTP) ? std::make_unique<llama_moe_slot_runtime>(model) : nullptr),
     cvec(std::make_unique<llama_adapter_cvec>()),
     loras(std::make_unique<llama_adapter_loras>()),
     balloc(std::make_unique<llama_batch_allocr>(model.hparams.n_pos_per_embd())) {
@@ -3964,6 +3964,10 @@ float * llama_get_embeddings_seq(llama_context * ctx, llama_seq_id seq_id) {
 
 void llama_set_embeddings_pre_norm(llama_context * ctx, bool value, bool masked) {
     ctx->set_embeddings_pre_norm(value, masked);
+}
+
+int32_t llama_model_n_embd_pre_norm(const llama_model * model) {
+    return model->hparams.n_embd_pre_norm();
 }
 
 float * llama_get_embeddings_pre_norm(llama_context * ctx) {

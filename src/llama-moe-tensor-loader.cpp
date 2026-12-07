@@ -53,7 +53,9 @@ llama_moe_tensor_loader::llama_moe_tensor_loader(llama_model_base & model, llama
         return tn(fam_ids[fi], "weight", model.moe_physical_layer(il)).str();
     };
     // family -> (bytes_per_expert -> 层号升序)
-    for (int il = 0; il < (int) model.hparams.n_layer; ++il) {
+    const int bank_layers = model.hparams.n_layer -
+            (model.arch == LLM_ARCH_QWEN4EXP ? model.hparams.nextn_predict_layers : 0);
+    for (int il = 0; il < bank_layers; ++il) {
         for (int fi = 0; fi < 4; ++fi) {
             const auto * e = model.moe_experts_entry(name_for_visit(fi, il).c_str());
             if (e) {

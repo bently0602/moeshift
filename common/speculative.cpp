@@ -26,6 +26,7 @@ const std::map<std::string, common_speculative_type> common_speculative_type_fro
     {"draft-eagle3",  COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3},
     {"draft-mtp",     COMMON_SPECULATIVE_TYPE_DRAFT_MTP},
     {"draft-dflash",  COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH},
+    {"draft-dflash2", COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2},
     {"draft-dspark",  COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK},
     {"ngram-simple",  COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE},
     {"ngram-map-k",   COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K},
@@ -833,6 +834,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     bool is_mrope = false;
 
     // draft-dspark: the draft carries a Markov head and uses an anchor-first block layout
+    int selector_top_k = 0;
     const bool is_dspark;
 
     // Inkling2 DSpark (llama.cpp b12720, greedy drafting only):
@@ -900,6 +902,14 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         }
         mask_token_id = llama_vocab_mask(llama_model_get_vocab(model_dft));
 
+        char value[32] = {};
+        const bool has_selector = llama_model_meta_val_str(model_dft, "dflash.selector_top_k", value, sizeof(value)) >= 0;
+        if (has_selector != (type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2)) {
+            throw std::runtime_error("DFlash2 requires draft-dflash2 and a matching selector checkpoint");
+        }
+        if (has_selector) {
+            selector_top_k = std::stoi(value);
+        }
         raw_features = llama_model_dflash_raw_features(model_dft);
         {
             char buf[32] = {};
@@ -970,7 +980,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
         // the context states come back for every injected row, not only output rows
         llama_set_embeddings_pre_norm(ctx_dft, true, /*masked*/ !has_markov_context);
-        llama_set_causal_attn(ctx_dft, false); // DFlash needs non-causal attention
+        const bool causal = selector_top_k && llama_model_meta_val_str(model_dft, "dflash.attention.causal", value, sizeof(value)) >= 0 &&
+                std::strcmp(value, "true") == 0;
+        llama_set_causal_attn(ctx_dft, causal);
 
         const char * pe = std::getenv("LLAMA_SPEC_PROF");
         prof.on = pe && *pe && *pe != '0';
@@ -1267,7 +1279,25 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
             auto & result = *dp.result;
 
-            if (is_dspark && sample_from_anchor) {
+            if (selector_top_k) {
+                const float * lattice = llama_get_embeddings_pre_norm(ctx_dft);
+                int predecessor = 0;
+                for (int i = 1; i < n_block_tokens; ++i) {
+                    const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
+                    const float * scores = row + selector_top_k * (1 + predecessor);
+                    predecessor = (int) (std::max_element(scores, scores + selector_top_k) - scores);
+                    if (params.p_min > 0.0f) {
+                        double sum = 0;
+                        for (int k = 0; k < selector_top_k; ++k) {
+                            sum += std::exp(scores[k] - scores[predecessor]);
+                        }
+                        if (1.0 / sum < params.p_min) {
+                            break;
+                        }
+                    }
+                    result.push_back((llama_token) row[predecessor]);
+                }
+            } else if (is_dspark && sample_from_anchor) {
                 // DSpark predicts the next token from position 0 and optionally truncates
                 // at the first position below the confidence threshold.
                 const float * conf = params.p_min > 0.0f ? llama_get_embeddings_pre_norm(ctx_dft) : nullptr;
@@ -1381,7 +1411,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         auto * ctx_dft = this->params.ctx_dft;
         GGML_ASSERT(ctx_tgt && ctx_dft && "MTP requires ctx_tgt and ctx_dft to be set");
 
-        n_embd = llama_model_n_embd(llama_get_model(ctx_dft));
+        n_embd = llama_model_n_embd_pre_norm(llama_get_model(ctx_dft));
+        if (n_embd != llama_model_n_embd_pre_norm(llama_get_model(ctx_tgt))) {
+            throw std::runtime_error("MTP draft and target hidden-state widths differ");
+        }
 
         LOG_INF("%s: adding speculative implementation 'draft-mtp'\n", __func__);
         LOG_INF("%s: - n_max=%d, n_min=%d, p_min=%.2f, n_embd=%d, backend_sampling=%d\n", __func__, this->params.n_max, this->params.n_min, this->params.p_min, n_embd, (int) this->params.backend_sampling);
@@ -1543,6 +1576,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 continue;
             }
 
+            if (batch_in.pos[i_batch_beg[seq_id]] == 0) {
+                std::fill(pending_h[seq_id].begin(), pending_h[seq_id].end(), 0.0f);
+            }
             set_h(i_batch_beg[seq_id], pending_h[seq_id].data());
         }
 
@@ -2211,6 +2247,7 @@ std::string common_speculative_type_to_str(common_speculative_type type) {
         case COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3:  return "draft-eagle3";
         case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:     return "draft-mtp";
         case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:  return "draft-dflash";
+        case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2: return "draft-dflash2";
         case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:  return "draft-dspark";
         case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:  return "ngram-simple";
         case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:   return "ngram-map-k";
@@ -2265,6 +2302,7 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
             case COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3:
             case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:
             case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
+            case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
             case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
                 n_max = std::max(n_max, std::max(0, spec->draft.n_max));
                 break;
@@ -2305,6 +2343,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         bool has_draft_eagle3 = (enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3)) && params.draft.ctx_dft != nullptr;
         bool has_draft_mtp    = (enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_DRAFT_MTP))    && params.draft.ctx_dft != nullptr;
         bool has_draft_dflash = (enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH)) && params.draft.ctx_dft != nullptr;
+        bool has_draft_dflash2 = (enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2)) && params.draft.ctx_dft != nullptr;
         bool has_draft_dspark = (enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK)) && params.draft.ctx_dft != nullptr;
 
 
@@ -2316,7 +2355,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         bool has_ngram_mod     = (enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_NGRAM_MOD));
 
         // when adding a new type - update here the logic above
-        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 11);
+        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 12);
 
         // this list here defines the priority of the speculators
         // the one with highest priority are listed first
@@ -2343,7 +2382,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                 has_draft_simple = false;
             }
         } else if (has_draft_model_path && !has_draft_mtp && !has_draft_eagle3 &&
-                   !has_draft_dflash && !has_draft_dspark) {
+                   !has_draft_dflash && !has_draft_dflash2 && !has_draft_dspark) {
             LOG_WRN("%s: draft model is specified but 'draft' speculative type is not explicitly enabled - enabling it\n", __func__);
             has_draft_simple = true;
         }
@@ -2359,6 +2398,9 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         }
         if (has_draft_dflash) {
             configs.push_back(common_speculative_config(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH, params));
+        }
+        if (has_draft_dflash2) {
+            configs.push_back(common_speculative_config(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2, params));
         }
         if (has_draft_dspark) {
             configs.push_back(common_speculative_config(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK, params));
@@ -2387,9 +2429,10 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                 impls.push_back(std::make_unique<common_speculative_impl_draft_dflash>(config.params, n_seq));
                 break;
             }
+            case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
             case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK: {
                 impls.push_back(std::make_unique<common_speculative_impl_draft_dflash>(
-                        config.params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK));
+                        config.params, n_seq, config.type));
                 break;
             }
             case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE: {

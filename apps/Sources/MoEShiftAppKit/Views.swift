@@ -140,6 +140,18 @@ struct MainView: View {
                 }
                 Text("\(model.spec.displayName) (\(model.spec.tagline)), with settings measured on a Mac Studio M5 Max with 36 GB. One request runs at a time.")
                     .font(.caption).foregroundStyle(.secondary)
+                if model.spec.dflash2 != nil {
+                    QuantPicker(model: model).disabled(locked)
+                    Picker("Drafting", selection: $model.settings.draftMode) {
+                        Text("Undrafted").tag(Qwen4DraftMode.undrafted)
+                        Text("Built-in MTP").tag(Qwen4DraftMode.mtp)
+                        Text("DFlash2").tag(Qwen4DraftMode.dflash2)
+                    }
+                    .disabled(locked)
+                    if model.settings.draftMode == .dflash2, let status = model.dflash2Status {
+                        Text(status).font(.caption)
+                    }
+                }
                 Picker("Thinking", selection: Binding(
                     get: { model.settings.reasoningEffort ?? model.spec.defaultReasoningEffort },
                     set: { model.settings.reasoningEffort = $0 })) {
@@ -355,6 +367,20 @@ struct LogView: View {
     }
 }
 
+private struct QuantPicker: View {
+    @ObservedObject var model: AppModel
+
+    var body: some View {
+        Picker("Quantization", selection: Binding(get: { model.spec.quant ?? .q6 }, set: model.selectQuant)) {
+            ForEach(Qwen4Quant.allCases, id: \.self) { quant in
+                let spec = ModelSpec.qwen4Model(quant)
+                let installed = InstalledModel.find(spec: spec, in: model.folder(for: quant)) != nil
+                Text("\(quant.rawValue) · \(installed ? "Installed" : "Available to download") · \(formatBytes(spec.downloadBytes))").tag(quant)
+            }
+        }
+    }
+}
+
 // MARK: - Setup
 
 struct SetupView: View {
@@ -369,6 +395,10 @@ struct SetupView: View {
                     Text("The app downloads \(formatBytes(model.spec.downloadBytes)) from Hugging Face (\(model.spec.repo)), checks it, and prepares \(formatBytes(model.spec.keptBytes)) of model files: the experts the engine reads from the SSD for each token, and the rest of the model in one smaller file. The download is not needed afterwards.")
                         .foregroundStyle(.secondary)
                 }
+            }
+
+            if model.spec.quant != nil {
+                QuantPicker(model: model).disabled(busy)
             }
 
             if let found = InstalledModel.find(spec: model.spec, in: model.settings.modelFolder), preparer.phase != .running {

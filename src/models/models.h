@@ -1091,6 +1091,10 @@ struct llama_model_eagle3 : public llama_model_base {
 
 
 struct llama_model_dflash : public llama_model_base {
+    void load_tensors_dflash2();
+    static ggml_tensor * build_dflash2_conv(llm_graph_context & g, ggml_tensor * hidden, ggml_tensor * dynamic,
+            ggml_tensor * base, int side);
+    static void build_dflash2_selector(llm_graph_context & g, const llama_model & model, ggml_tensor * tokens);
     llama_model_dflash(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
@@ -1923,6 +1927,10 @@ struct llama_model_qwen35 : public llama_model_base {
 
 struct llama_model_qwen4exp : public llama_model_base {
     std::unique_ptr<llama_ssd_rows> ple_reader;
+    std::vector<ggml_tensor *> resident_experts;
+    void load_resident_experts();
+    // prediction blocks appended to the Qwen4 file
+    uint32_t n_layer_mtp = 0;
     llama_model_qwen4exp(const struct llama_model_params & params) : llama_model_base(params) {}
 
     class llm_graph_input_qsa;
@@ -1933,6 +1941,8 @@ struct llama_model_qwen4exp : public llama_model_base {
     struct graph : public llm_build_delta_net_base {
         graph(const llama_model & model, const llm_graph_params & params);
     protected:
+        void build_mtp(int * sections);
+
         // HC replaces every layer norm: residual is [n_embd, hc, n_tokens]
         ggml_tensor * build_hc_mix(
                     ggml_tensor * x,

@@ -1,6 +1,10 @@
 import Foundation
 import Security
 
+enum Qwen4DraftMode: String, Codable {
+    case undrafted, mtp, dflash2
+}
+
 enum ChatToolMode: String, Codable, CaseIterable {
     case readOnly, local, all, automatic
 
@@ -45,6 +49,9 @@ public struct AppSettings: Codable, Equatable {
     /// Whether the engine loads the spec's vision encoder, so requests may include images. Off by
     /// default: the encoder is downloaded when this is turned on and costs memory only while on.
     public var imageInput: Bool = false
+    var quant: Qwen4Quant?
+    var quantFolders: [String: String]?
+    var draftMode: Qwen4DraftMode = .mtp
     var chatToolMode: ChatToolMode = .readOnly
 
     /// The built-in tools that change things, added to the profile's read-only ones.
@@ -55,10 +62,8 @@ public struct AppSettings: Codable, Equatable {
     public static let budgetRange = 64...131_072
 
     static func defaults(for spec: ModelSpec) -> AppSettings {
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        let models = home.appendingPathComponent(".moeshift/models/\(spec.alias)")
         return AppSettings(
-            modelFolder: models.path,
+            modelFolder: spec.defaultFolder,
             downloadFolder: Volumes.defaultDownloadFolder(needing: spec.downloadBytes).path,
             port: spec.defaultPort,
             shareOnNetwork: false,
@@ -70,7 +75,7 @@ public struct AppSettings: Codable, Equatable {
             lowBudget: nil,
             mediumBudget: nil,
             highBudget: nil,
-            webChat: true)
+            webChat: true, quant: spec.quant)
     }
 
     /// The key the engine requires, or nil when it requires none.
@@ -101,6 +106,9 @@ extension AppSettings {
         highBudget = try c.decodeIfPresent(Int.self, forKey: .highBudget)
         webChat = try c.decodeIfPresent(Bool.self, forKey: .webChat) ?? true
         imageInput = try c.decodeIfPresent(Bool.self, forKey: .imageInput) ?? false
+        quant = try c.decodeIfPresent(Qwen4Quant.self, forKey: .quant)
+        quantFolders = try c.decodeIfPresent([String: String].self, forKey: .quantFolders)
+        draftMode = try c.decodeIfPresent(Qwen4DraftMode.self, forKey: .draftMode) ?? .mtp
         let legacy = try decoder.container(keyedBy: LegacyToolKey.self)
         let writesAllowed = try legacy.decodeIfPresent(Bool.self, forKey: .chatWriteTools) ?? false
         chatToolMode = try c.decodeIfPresent(ChatToolMode.self, forKey: .chatToolMode)
@@ -120,7 +128,7 @@ struct SettingsStore {
 
     init(spec: ModelSpec) {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        folder = support.appendingPathComponent("MoEShift/\(spec.alias)")
+        folder = support.appendingPathComponent("MoEShift/\(spec.profileAlias)")
     }
 
     var settingsURL: URL { folder.appendingPathComponent("settings.json") }
@@ -216,6 +224,16 @@ struct InstalledModel: Equatable {
         return complete ? InstalledModel(gguf: shards[0], experts: experts, stripped: false, draft: draft, vision: vision) : nil
     }
 
+    static func dflash2URL(_ checkpoint: PinnedFile, settings: AppSettings) -> URL? {
+        let folders = [settings.modelFolder] + Qwen4Quant.allCases.map {
+            settings.quantFolders?[$0.rawValue] ?? ModelSpec.qwen4Model($0).defaultFolder
+        }
+        for folder in folders {
+            if let url = fileURL(checkpoint, in: URL(fileURLWithPath: folder)) { return url }
+        }
+        return nil
+    }
+
     static func draftURL(spec: ModelSpec, in folder: URL) -> URL? { fileURL(spec.draft, in: folder) }
 
     /// A pinned file in the model folder at its exact size (the download checks its SHA-256).
@@ -266,6 +284,14 @@ enum ConfigWriter {
         env["LLAMA_DFLASH_SHARE_EMBD"] = nil
     }
 
+    /// The Qwen4 decode settings for at most one drafted token: 2-row checks in a 12-slot window.
+    static func oneDraft(_ env: Any?) -> [String: Any] {
+        var env = env as? [String: Any] ?? [:]
+        env["LLAMA_MOE_DECODE_ROWS"] = 2
+        env["LLAMA_MOE_DECODE_WINDOW"] = 12
+        return env
+    }
+
     static func profileTemplate() throws -> URL {
         if let url = Bundle.main.url(forResource: "moeshift", withExtension: "json") { return url }
         throw AppError("The app bundle has no moeshift.json; build it with apps/build.sh.")
@@ -275,10 +301,11 @@ enum ConfigWriter {
         let data = try Data(contentsOf: try profileTemplate())
         guard let template = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let models = template["models"] as? [String: Any],
-              var profile = models[spec.alias] as? [String: Any],
+              var profile = models[spec.profileAlias] as? [String: Any],
               var args = profile["args"] as? [String: Any] else {
             throw AppError("moeshift.json has no profile for \(spec.alias).")
         }
+        if spec.quant != nil { args["alias"] = spec.alias }
         args["model"] = model.gguf.path
         args["moe-experts"] = model.experts.path
         if spec.draft != nil {
@@ -288,6 +315,25 @@ enum ConfigWriter {
                 var env = profile["env"] as? [String: Any] ?? [:]
                 withoutDraft(args: &args, env: &env)
                 profile["env"] = env
+            }
+        }
+        if let checkpoint = spec.dflash2 {
+            args.removeValue(forKey: "spec-draft-model")
+            switch settings.draftMode {
+            case .undrafted:
+                args["spec-type"] = "none"
+                profile["env"] = oneDraft(profile["env"])
+            case .mtp: args["spec-type"] = "draft-mtp"
+            case .dflash2:
+                // DFlash2 was measured with one drafted token in 2-row checks; the profile's two-token
+                // checks and wider window are for the MTP layer.
+                args["spec-draft-n-max"] = 1
+                profile["env"] = oneDraft(profile["env"])
+                guard let file = InstalledModel.dflash2URL(checkpoint, settings: settings) else {
+                    throw AppError("The DFlash2 checkpoint is missing from the model folder.")
+                }
+                args["spec-type"] = "draft-dflash2"
+                args["spec-draft-model"] = file.path
             }
         }
         // Image input: only with the setting on and the encoder downloaded; text-only otherwise.

@@ -2,8 +2,7 @@
 
 Notes from 2026-11-28 on the block draft models published for the models this fork targets, and on
 what the fork can run. The descriptions of the formats come from the fork's loader
-(`src/models/dflash.cpp`) and from the GGUF headers of the published files. The DFlash2
-description is inferred from tensor names and metadata alone, not from a paper or reference code.
+(`src/models/dflash.cpp`) and from the GGUF headers of the published files. The Qwen4 DFlash2 implementation follows llama.cpp revision `74e7f44`.
 
 ## How speculative decoding helps here
 
@@ -24,7 +23,10 @@ The target checks every drafted token, so in principle the output is what the ta
 written alone: identical with greedy decoding, and the same distribution with sampling. In practice
 a multi-row check rounds slightly differently from a one-row step, so near-ties can flip. For
 Inkling with two-row checks this was measured as mean KL divergence 0.0026 against one-row decode,
-with the same top token 99.0% of the time (`MACM5MAX36GB.md`). Checking 8 rows has not been
+with the same top token 99.0% of the time (`MACM5MAX36GB.md`). Qwen4's two- and three-row checks
+match one-row decode exactly with its profile (per-token V rotation and exact-row mat-vecs), so its
+MTP and DFlash2 answers equal undrafted ones. Four-row checks (three MTP proposals) do not: they
+changed 3–5 of 8 greedy answers, cause not yet found. Checking 8 rows has not been
 measured on any target and needs its own quality comparison.
 
 ## DFlash (the base design)
@@ -84,17 +86,16 @@ The fork's loader cannot load it as it is, so it has to be ported.
 
 ## DFlash2 (a different fix for the same weakness)
 
-Inferred from the files:
+The Qwen4 checkpoint applies grouped convolutions to its attention and feed-forward layers.
+At each draft position the selector scores 16 candidate tokens conditioned on the previous
+candidate. The first position uses the committed anchor token. The decoder follows the highest
+scoring transition at each step. The checkpoint requests causal attention and shares the target's
+input embedding and output projection. It consumes the mean across the target's residual streams
+at the inputs of layers 20, 24, 28, 32 and 36.
 
-- **Short convolutions inside the draft** (`attn_conv_*`, `ffn_conv_*`; kernel 2, group 16), so
-  neighbouring positions share information directly.
-- **A "selector"** (`selector_hidden`, `selector_predecessor`, `selector_successor`; rank 256,
-  top 16). It appears to choose each position's token from a shortlist of 16 candidates, using the
-  tokens on either side.
-- **Non-causal attention** (`dflash.attention.causal = false`).
-- **No Markov head and no confidence head.**
-
-**Fork support:** none. It would be a new port. Whether it drafts better than DSpark is unknown.
+Select `--spec-type draft-dflash2 --spec-draft-model PATH` with the Qwen4 profile. The app
+supplies both arguments. Its default draft length is one token. The engine also verifies
+longer proposals up to the checkpoint's seven-token maximum.
 
 ## What exists for the fork's models
 
@@ -103,13 +104,15 @@ Inferred from the files:
 | Qwen3.6-35B-A3B | `RedHatAI/Qwen3.6-35B-A3B-speculator.dspark`; GGUFs: `Anbeeld/Qwen3.6-35B-A3B-DSpark-GGUF`, `adriabama06/Qwen3.6-35B-A3B-speculator.dspark-GGUF` (Q4_K_M 0.57 GB, Q8_0 1.0 GB) | DSpark: 5 layers, block 8, target layers [2, 10, 20, 30, 37], Markov and confidence heads; own 32,000-token head with `d2t` | **Yes, in the Qwen3.6 profile** (Anbeeld Q4_K_M), after loader support for its reduced vocabulary. See results below. |
 | Qwen3.6-35B-A3B | `williamliao/Qwen3.6-35B-A3B-DSPARK-GGUF`, a quantized copy of a draft trained against an NVFP4 build of the target | DSpark: 6 layers, 8 target layers | Probably, untested. It has no `d2t` or output tensors. |
 | Qwen3.6-35B-A3B | `z-lab/Qwen3.6-35B-A3B-DFlash`; GGUF: `magnitudedev/...-DFlash-GGUF` | DFlash: 6 layers, block 16 | Probably. Superseded by DSpark. |
-| Qwen3.6-35B-A3B | `incoai/Qwen3.6-35B-A3B-DFlash2`; GGUF: `aminya/...-DFlash2-GGUF` | DFlash2 | No. |
+| Qwen3.6-35B-A3B | `incoai/Qwen3.6-35B-A3B-DFlash2`; GGUF: `aminya/...-DFlash2-GGUF` | DFlash2 | Untested. |
 | Qwen 3.8 Flash Next | `shadowpa0327/Qwen3.8-Flash-Next-DSpark` (safetensors only; trained against `nvidia/Qwen3.8-Flash-Next-NVFP4`; few downloads) | DSpark: 5 layers, block 7, target layers [1, 12, 23, 34, 45], Markov and confidence heads | **Tried, not adopted.** On the Coder, with a scratch converter and the hyper-connection branches averaged: 85% accepted, but no faster than n-gram drafting and 2 GB more memory ([details](../MACM5MAX36GB.md#dspark-drafting-for-flash-next-coder-tried-not-adopted)). |
-| Qwen 3.8 Flash Next | `incoai/Qwen3.8-Flash-Next-DFlash2` (and its GGUF repos) | DFlash2: 5 layers, block 8, target layers [6, 16, 26, 36, 46] | No. |
-| Qwen 3.8 Flash Next | Several MTP drafter GGUFs | MTP | No. The fork removed MTP execution in 647d8a9. |
+| Qwen 3.8 Flash Next | `incoai/Qwen3.8-Flash-Next-DFlash2` (and its GGUF repos) | DFlash2: 5 layers, block 8, target layers [6, 16, 26, 36, 46] | Untested. |
+| Qwen4-35B-A3B | `foobarbif/Qwen4-35B-A3B-DFlash2-GGUF`, Q8_0 (431 MB) | DFlash2 | Yes, selectable in the Qwen4 app. |
+| Qwen4-35B-A3B | Prediction block included in the target GGUF and its prepared experts | Native MTP | Yes. Select `draft-mtp` with no draft model path. |
+| Qwen 3.8 Flash Next | Several MTP drafter GGUFs | MTP | No. The fork removed MTP execution in 647d8a9 and restored it only for a prediction block appended to the target GGUF (Qwen4); separate MTP drafter files are not loaded. |
 | Flash Next Coder | None made for it | — | The Flash Next DSpark draft was tried on it (above). |
 | Inkling 2 Mini | `dspark-Inkling-2-Mini-Q8_0.gguf` (404 MB) and BF16 in `ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF`; `Ninnix96/Inkling-2-Mini-DSpark-GGUF` has the same layout | ISTA's DSpark variant (above): 3 layers, block 8 | **Yes, in the Inkling profile** (Q8_0), ported from llama.cpp b12720 (greedy drafting). |
-| Inkling 2 Mini | `incoai/Inkling-2-Mini-DFlash2` (and its GGUF repos) | DFlash2 | No. |
+| Inkling 2 Mini | `incoai/Inkling-2-Mini-DFlash2` (and its GGUF repos) | DFlash2 | Untested. |
 
 ## Results on Qwen3.6 (2026-11-28)
 

@@ -2,7 +2,7 @@ import Foundation
 
 /// Headless checks of the app's non-UI paths, run from a built bundle:
 ///
-///   <App>.app/Contents/MacOS/<exe> --selftest-engine [--port N] [--lan | --local] [--no-web-chat] [--write-tools] [--model-folder DIR] [--image-input] [--switch-port M]
+///   <App>.app/Contents/MacOS/<exe> --selftest-engine [--port N] [--draft-mode MODE] [--lan | --local] [--no-web-chat] [--write-tools] [--model-folder DIR] [--image-input] [--switch-port M]
 ///       starts the engine with the saved settings (and this port, shared on the network with the
 ///       saved API key, or this model folder, or image input on), waits until the model is loaded,
 ///       checks what /props reports for images, stops it. With --switch-port, it first
@@ -30,9 +30,21 @@ enum SelfTest {
     @MainActor
     private static func engine(spec: ModelSpec) async -> Int32 {
         let model = AppModel(spec: spec)
+        defer { model.settings = model.saved }
         let args = CommandLine.arguments
         if let i = args.firstIndex(of: "--port"), i + 1 < args.count, let port = Int(args[i + 1]) {
             model.settings.port = port
+        }
+        if let i = args.firstIndex(of: "--quant") {
+            guard spec.quant != nil, i + 1 < args.count, let quant = Qwen4Quant(rawValue: args[i + 1]) else { return 1 }
+            model.selectQuant(quant)
+        }
+        if let i = args.firstIndex(of: "--draft-mode") {
+            guard spec.dflash2 != nil, i + 1 < args.count, let mode = Qwen4DraftMode(rawValue: args[i + 1]) else {
+                print("selftest: --draft-mode takes undrafted, mtp or dflash2 on Qwen4")
+                return 1
+            }
+            model.settings.draftMode = mode
         }
         if args.contains("--lan") { model.settings.shareOnNetwork = true }
         if args.contains("--local") { model.settings.shareOnNetwork = false }
@@ -66,7 +78,6 @@ enum SelfTest {
         }
         // After the model folder: turning image input on fetches the encoder into it if missing.
         if args.contains("--image-input") { model.settings.imageInput = true }
-        defer { model.settings = model.saved }
         guard let installed = model.installed else {
             print("selftest: no prepared model in \(model.settings.modelFolder)")
             return 1

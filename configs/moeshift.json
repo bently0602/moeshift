@@ -70,6 +70,40 @@
         "LLAMA_MOE_DECODE_ROWS": 2
       }
     },
+    "qwen4-35b-a3b-ud-q4-k-xl": {
+      "args": {
+        "model": "/path/to/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+        "moe-experts": "/path/to/experts",
+        "ctx-size": 131072,
+        "ctx-checkpoints": 1,
+        "cache-ram": 4096,
+        "prefill-max-tokens": 6144,
+        "moe-prefill-bank": 512,
+        "moe-decode-bank": 0,
+        "n-gpu-layers": 99,
+        "flash-attn": "on",
+        "cache-type-k": "q8_0",
+        "cache-type-v": "q8_0",
+        "threads": 10,
+        "no-mmap": true,
+        "spec-type": "draft-mtp",
+        "spec-draft-n-max": 2,
+        "tools": "read_file,file_glob_search,grep_search,get_datetime",
+        "alias": "qwen4-35b-a3b-ud-q4-k-xl"
+      },
+      "env": {
+        "LLAMA_MOE_QUIET": 1,
+        "LLAMA_GPU_KEEPALIVE": 1,
+        "LLAMA_MOE_DECODE_WINDOW": 16,
+        "LLAMA_MOE_LOOKAHEAD_PREFETCH": 1,
+        "LLAMA_MOE_PREFETCH_READ": 8,
+        "LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH": 8,
+        "LLAMA_MOE_PREFILL_PIPELINE": 1,
+        "LLAMA_MOE_PROTECTED_SLOTS": 0,
+        "LLAMA_MOE_DECODE_ROWS": 3,
+        "GGML_METAL_MV_EXACT_ROWS": 1
+      }
+    },
     "qwen-3.6-35b-a3b-q6-xl": {
       "args": {
         "model": "/path/to/Qwen3.6-35B-A3B-UD-Q6_K_XL.gguf",

@@ -16,7 +16,10 @@ struct ggml_cgraph;
 struct ggml_context;
 struct ggml_tensor;
 
-ggml_tensor * llama_mul_mat_hadamard(ggml_context * ctx, ggml_tensor * cur, ggml_tensor * rot);
+// per_token: rotate each token's rows as one batch ([n, rows per token, tokens]) instead of folding the
+// tokens into the rows, so the backend picks the kernel a single token gets; a speculative check then
+// stores the same rotated values as single-token decode
+ggml_tensor * llama_mul_mat_hadamard(ggml_context * ctx, ggml_tensor * cur, ggml_tensor * rot, bool per_token = false);
 
 struct llama_cparams;
 struct llama_layer;

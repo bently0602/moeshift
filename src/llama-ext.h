@@ -103,6 +103,8 @@ LLAMA_API void llama_set_embeddings_pre_norm(struct llama_context * ctx, bool va
 
 // mirrors:
 // LLAMA_API float * llama_get_embeddings(struct llama_context * ctx);
+LLAMA_API int32_t llama_model_n_embd_pre_norm(const struct llama_model * model);
+
 LLAMA_API float * llama_get_embeddings_pre_norm    (struct llama_context * ctx);
 
 // LLAMA_API float * llama_get_embeddings_ith(struct llama_context * ctx, int32_t i);

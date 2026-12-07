@@ -2574,6 +2574,16 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
         params.extra_context[el.first] = json::parse(el.second);
     }
 
+    // Qwen4 spells its highest effort "xhigh" and has no medium level.
+    // Leave medium at the template's default high with the server's medium budget.
+    if (src.find("'Reasoning effort is set to ' + effort") != std::string::npos &&
+        !params.extra_context.contains("reasoning_effort") && inputs.enable_thinking) {
+        const auto & effort = inputs.reasoning_effort;
+        if (effort == "low" || effort == "high" || effort == "xhigh" || effort == "max") {
+            params.extra_context["reasoning_effort"] = effort == "max" ? "xhigh" : effort;
+        }
+    }
+
     if (!inputs.json_schema.empty()) {
         params.json_schema = json::parse(inputs.json_schema);
     }

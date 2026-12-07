@@ -1689,6 +1689,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
+    if (arch == LLM_ARCH_QWEN4EXP && hparams.nextn_predict_layers) {
+        static_cast<llama_model_qwen4exp *>(this)->load_resident_experts();
+    }
+
     // DFlash/DSpark drafts with a reduced vocabulary: keep the draft -> target token map on the host.
     // d2t holds absolute target ids (strictly increasing) or EAGLE3-style offsets (target = i + d2t[i]).
     if (arch == LLM_ARCH_DFLASH && d2t) {
@@ -2382,8 +2386,14 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     }
 
                     if (needs_mem_idx) {
-                        filter_attn = [&](int32_t il) { return !hparams.is_recurrent(il); };
-                        filter_recr = [&](int32_t il) { return hparams.is_recurrent(il); };
+                        const int main_layers = hparams.n_layer - hparams.nextn_predict_layers;
+                        const bool draft = params.ctx_type == LLAMA_CONTEXT_TYPE_MTP;
+                        filter_attn = [&, main_layers, draft](int32_t il) {
+                            return ((il >= main_layers) == draft) && !hparams.is_recurrent(il);
+                        };
+                        filter_recr = [&, main_layers, draft](int32_t il) {
+                            return !draft && il < main_layers && hparams.is_recurrent(il);
+                        };
                         filter_idx = filter_attn;
                     }
 
@@ -2558,6 +2568,7 @@ llama_model_params llama_model_default_params() {
         /*.no_host                     =*/ false,
         /*.no_alloc                    =*/ false,
         /*.partial_load                =*/ false,
+        /*.load_qwen4_mtp              =*/ false,
     };
 
     return result;

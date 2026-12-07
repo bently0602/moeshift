@@ -53,6 +53,15 @@ final class Preparer: ObservableObject {
         let modelFolder = URL(fileURLWithPath: settings.modelFolder)
         try FileManager.default.createDirectory(at: modelFolder, withIntermediateDirectories: true)
 
+        if let quant = spec.quant {
+            for other in Qwen4Quant.allCases where other != quant {
+                let variant = ModelSpec.qwen4Model(other)
+                if InstalledModel.find(spec: variant, in: modelFolder.path) != nil {
+                    throw AppError("This folder contains \(other.rawValue). Choose a separate folder for \(quant.rawValue).")
+                }
+            }
+        }
+
         // 1. The GGUF: the user's, one already on disk, or a download.
         var downloaded: [URL] = []
         let first: URL

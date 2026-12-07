@@ -5,10 +5,10 @@ import SwiftUI
 /// The state behind one app's window.
 @MainActor
 final class AppModel: ObservableObject {
-    let spec: ModelSpec
+    private(set) var spec: ModelSpec
     let store: SettingsStore
     let engine: Engine
-    let preparer: Preparer
+    private(set) var preparer: Preparer
 
     @Published var settings: AppSettings {
         didSet {
@@ -28,17 +28,48 @@ final class AppModel: ObservableObject {
     @Published private(set) var visionStatus: String?
 
     init(spec: ModelSpec) {
-        self.spec = spec
         store = SettingsStore(spec: spec)
         engine = Engine(store: store)
-        preparer = Preparer(spec: spec)
         let loaded = store.load()
-        let initial = loaded ?? AppSettings.defaults(for: spec)
+        var initial = loaded ?? AppSettings.defaults(for: spec)
+        if spec.quant != nil, initial.quant == nil {
+            // The previous app only offered Q4. Remember its location when migrating to Q6.
+            initial.quantFolders = [Qwen4Quant.q4.rawValue: initial.modelFolder]
+            initial.quant = .q6
+            initial.modelFolder = ModelSpec.qwen4.defaultFolder
+        }
+        if spec.quant != nil, let quant = initial.quant {
+            self.spec = ModelSpec.qwen4Model(quant)
+        } else {
+            self.spec = spec
+        }
+        preparer = Preparer(spec: self.spec)
         settings = initial
         saved = initial
-        if loaded == nil { try? store.save(settings) }
+        if loaded != initial { try? store.save(settings) }
         portText = String(settings.port)
         refreshInstalled()
+    }
+
+    func folder(for quant: Qwen4Quant) -> String {
+        if settings.quant == quant { return settings.modelFolder }
+        return settings.quantFolders?[quant.rawValue] ?? ModelSpec.qwen4Model(quant).defaultFolder
+    }
+
+    func selectQuant(_ quant: Qwen4Quant) {
+        guard let old = spec.quant, old != quant, preparer.phase != .running,
+              !engine.state.isRunning, engine.state != .stopping else { return }
+        var next = settings
+        var folders = next.quantFolders ?? [:]
+        folders[old.rawValue] = next.modelFolder
+        next.quantFolders = folders
+        next.modelFolder = folder(for: quant)
+        next.quant = quant
+        spec = ModelSpec.qwen4Model(quant)
+        preparer = Preparer(spec: spec)
+        settings = next
+        refreshInstalled()
+        showingSetup = installed == nil
     }
 
     func refreshInstalled() {
@@ -70,6 +101,12 @@ final class AppModel: ObservableObject {
             showingSetup = true
             return
         }
+        let folder = URL(fileURLWithPath: settings.modelFolder)
+        if settings.draftMode == .dflash2, let draft = spec.dflash2,
+           InstalledModel.dflash2URL(draft, settings: settings) == nil {
+            fetchDFlash2AndStart(draft, in: folder)
+            return
+        }
         fetchDraftIfMissing(installed)
         fetchVisionIfNeeded()
         do {
@@ -80,6 +117,30 @@ final class AppModel: ObservableObject {
         }
         engine.start(config: store.configURL, port: settings.port, alias: spec.alias,
                      apiKey: settings.engineAPIKey)
+    }
+
+    @Published private(set) var dflash2Status: String?
+    private var dflash2Task: Task<Void, Never>?
+
+    private func fetchDFlash2AndStart(_ draft: PinnedFile, in folder: URL) {
+        guard dflash2Task == nil else { return }
+        dflash2Status = "Downloading DFlash2 (431 MB)…"
+        dflash2Task = Task {
+            defer { dflash2Task = nil }
+            do {
+                try await Downloader(url: draft.url, destination: folder.appendingPathComponent(draft.file.name),
+                                     size: draft.file.size, sha256: draft.file.sha256) { _ in }.run()
+                dflash2Status = nil
+                if settings.draftMode == .dflash2, settings.modelFolder == folder.path, !engine.state.isRunning {
+                    startEngine()
+                }
+            } catch {
+                dflash2Status = nil
+                if settings.draftMode == .dflash2, settings.modelFolder == folder.path, !engine.state.isRunning {
+                    engine.fail("DFlash2 download failed. " + error.localizedDescription)
+                }
+            }
+        }
     }
 
     private var draftTask: Task<Void, Never>?

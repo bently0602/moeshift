@@ -1505,6 +1505,24 @@ struct ggml_tensor * llama_model_loader::create_tensor_as_view(struct ggml_conte
     return tensor;
 }
 
+int llama_model_loader::skip_layers_from(int il0) {
+    int    n      = 0;
+    size_t nbytes = 0;
+    for (const auto & [name, w] : weights_map) {
+        int il = -1;
+        if (sscanf(name.c_str(), "blk.%d.", &il) == 1 && il >= il0) {
+            nbytes    += ggml_nbytes(w.tensor);
+            size_data -= ggml_nbytes(w.tensor);
+            n_created++;
+            n++;
+        }
+    }
+    if (n > 0) {
+        LLAMA_LOG_INFO("%s: ignoring %d tensors (%.2f MiB) of blocks %d and later\n", __func__, n, nbytes / 1024.0 / 1024.0, il0);
+    }
+    return n;
+}
+
 void llama_model_loader::done_getting_tensors(bool partial) const {
     // 合成出来的张量（gguf 里已剥离的专家）在文件里没有对应项，不参与「架构是否
     // 和文件匹配」的校验，否则会误判成「创建的张量比文件多」。

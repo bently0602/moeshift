@@ -49,7 +49,7 @@ constexpr int HTTP_POLLING_SECONDS = 1;
 // DFlash/DSpark block drafts: small compute batches suffice (see the draft context setup)
 static bool spec_block_draft(const common_params & params) {
     for (const auto t : params.speculative.types) {
-        if (t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH || t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) {
+        if (t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 || t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH || t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) {
             return true;
         }
     }
@@ -1031,6 +1031,7 @@ private:
                     params_base.model.path.c_str());
 
             auto cparams_mtp = common_context_params_to_llama(params_base);
+            cparams_mtp.n_ubatch = std::min(cparams_mtp.n_ubatch, 512u);
             cparams_mtp.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
             cparams_mtp.type_k   = params_base.speculative.draft.cache_type_k;
             cparams_mtp.type_v   = params_base.speculative.draft.cache_type_v;
@@ -3735,6 +3736,9 @@ private:
 
                 GGML_ASSERT(n_draft > 0);
 
+                // the verification rows: accepted token i was sampled from the target's logits at spec_rows[i]
+                const std::vector<int32_t> spec_rows = slot.spec_i_batch;
+
                 // verify and try to accept the draft
                 {
                     // save the sampler sampler state in case we need to restore it
@@ -3826,7 +3830,11 @@ private:
                     result.text_to_send = common_token_to_piece(slot.ctx_tgt, result.tok, accept_special_token(slot, result.tok));
                     result.prob         = 1.0f; // set later
 
-                    // TODO: set result.probs
+                    // Pre-sampling probabilities come from the verification row this token was sampled from.
+                    // TODO: post-sampling probabilities (the sampler keeps only the last row's candidates)
+                    if (slot.task->params.sampling.n_probs > 0 && !slot.task->params.post_sampling_probs) {
+                        populate_token_probs(slot, result, false, params_base.special, spec_rows[i]);
+                    }
 
                     slot.n_decoded += 1;
 
