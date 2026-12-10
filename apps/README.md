@@ -75,7 +75,10 @@ This builds the engine (`scripts/build-moeshift.sh`), then the five apps into `b
 bundle contains the `moeshift` binary and a copy of [configs/moeshift.json](../configs/moeshift.json),
 the tuned profiles. The engine is built for the Mac that builds it (`GGML_NATIVE`), and the apps
 are signed ad hoc, for that Mac only. Open them from `build/apps/` or copy them to `/Applications`.
-`apps/build.sh --skip-engine` reuses an existing `build/bin/moeshift`.
+`apps/build.sh --skip-engine` reuses an existing `build/bin/moeshift`. `apps/build.sh --install`
+also replaces the five apps in `/Applications` with the new builds; it installs nothing if any of
+them, or its engine, is running from there, so quit them first. Settings and model files are kept:
+they live outside the app bundles.
 
 ## First start
 

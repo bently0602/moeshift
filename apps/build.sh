@@ -7,17 +7,34 @@
 #   MoEShift Qwen4.app              Qwen4 35B A3B, port 8084
 # Each bundle holds the moeshift binary and a copy of configs/moeshift.json, the tuned profiles.
 # Needs only the Apple Command Line Tools and CMake (no Xcode). The apps are signed for this Mac
-# only (ad hoc); copy them to /Applications if you like.
+# only (ad hoc); copy them to /Applications if you like, or pass --install.
 #
-# Usage: apps/build.sh [--skip-engine]
+# Usage: apps/build.sh [--skip-engine] [--install]
 #   --skip-engine  reuse build/bin/moeshift instead of running scripts/build-moeshift.sh
+#   --install      also replace the five apps in /Applications with the new builds; stops before
+#                  copying anything if one of them (or its engine) is running there
 set -eu
+
+skip_engine=0
+install=0
+for arg in "$@"; do
+  case "$arg" in
+    --skip-engine) skip_engine=1 ;;
+    --install) install=1 ;;
+    *) echo "usage: apps/build.sh [--skip-engine] [--install]" >&2; exit 2 ;;
+  esac
+done
 
 cd "$(dirname "$0")/.."
 root="$(pwd)"
 out="$root/build/apps"
+apps="MoEShift Flash Next
+MoEShift A3B
+MoEShift Flash Next Coder
+MoEShift Inkling
+MoEShift Qwen4"
 
-if [ "${1-}" != --skip-engine ]; then
+if [ "$skip_engine" = 0 ]; then
   scripts/build-moeshift.sh
 fi
 [ -x build/bin/moeshift ] || { echo "build/bin/moeshift is missing; run without --skip-engine" >&2; exit 1; }
@@ -64,3 +81,22 @@ make_app A3BApp "MoEShift A3B" local.moeshift.a3b
 make_app FlashNextCoderApp "MoEShift Flash Next Coder" local.moeshift.flashnextcoder
 make_app InklingApp "MoEShift Inkling" local.moeshift.inkling
 make_app Qwen4App "MoEShift Qwen4" local.moeshift.qwen4
+
+if [ "$install" = 1 ]; then
+  # Replacing a bundle under a running app or engine would break it, so check all five first.
+  IFS='
+'
+  running=0
+  for name in $apps; do
+    if pgrep -f "/Applications/$name.app/Contents/MacOS/" >/dev/null; then
+      echo "$name is running from /Applications; quit it (and stop its engine) first" >&2
+      running=1
+    fi
+  done
+  [ "$running" = 0 ] || { echo "Nothing was installed." >&2; exit 1; }
+  for name in $apps; do
+    rm -rf "/Applications/$name.app"
+    ditto "$out/$name.app" "/Applications/$name.app"
+    echo "Installed /Applications/$name.app"
+  done
+fi
