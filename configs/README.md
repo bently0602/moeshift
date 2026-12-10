@@ -29,7 +29,11 @@ The Qwen3.6 profile also drafts with a DSpark draft model where the text does no
 
 The Qwen4 profile is named for UD-Q4_K_XL but serves all three Unsloth quants with the same
 settings: the Qwen4 app copies it for Q4, Q6 (its default) or Q8, sets the model path and serves
-it as `qwen4`. Q6 and Q8 share one 21.76 GB n-gram shard; Q4 has its own 11.52 GB shard. The
+it as `qwen4`. Its second shard is the per-layer n-gram table, which the app takes from
+ISTA-DASLab at BF16 (40.96 GB, the checkpoint's values) for all three quants, saved as
+`Qwen4-35B-A3B-UD-<quant>_K_XL-00002-of-00002.gguf`; Unsloth's own second shard is Q8_0 (Q6, Q8) or
+IQ4_NL (Q4), which changes the next-token probabilities noticeably
+([measurements](../MACM5MAX36GB.md#qwen4-n-gram-table-type-uncommitted)). The
 profile drafts with the model's built-in prediction head (see `args.spec-type` below). The download
 links pin Unsloth's revision of December 7, 2026, which carries Qwen's updated prediction head; files
 downloaded before then can be patched in place with Unsloth's `MTP/graft_mtp.py`.
@@ -43,8 +47,8 @@ downloaded before then can be patched in place with Unsloth's `MTP/graft_mtp.py`
    |---|---|
    | ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF · IQ3_XXS | [Shard 1](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/resolve/main/IQ3_XXS/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf?download=true) and [shard 2](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/resolve/main/IQ3_XXS/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf?download=true) |
    | ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF · IQ1_M (256 of 512 experts) | [Shard 1](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF/resolve/main/IQ1_M/Qwen3.8-Flash-Next-GSQ-RCO-IQ1_M-00001-of-00002.gguf?download=true) and [shard 2](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF/resolve/main/IQ1_M/Qwen3.8-Flash-Next-GSQ-RCO-IQ1_M-00002-of-00002.gguf?download=true) (the same file as Flash Next's shard 2) |
-   | unsloth/Qwen4-35B-A3B-GGUF · UD-Q4_K_XL | [Shard 1](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/400b9113d44de8dfb8541a690aebbeaf8f597d3b/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf?download=true) and [shard 2](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/400b9113d44de8dfb8541a690aebbeaf8f597d3b/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf?download=true) (the per-layer n-gram table, kept in the stripped GGUF) |
-   | unsloth/Qwen4-35B-A3B-GGUF · UD-Q6_K_XL (the Qwen4 app's default) | [Shard 1](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/400b9113d44de8dfb8541a690aebbeaf8f597d3b/UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf?download=true) and [shard 2](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/400b9113d44de8dfb8541a690aebbeaf8f597d3b/UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf?download=true) (the per-layer n-gram table, shared with UD-Q8_K_XL) |
+   | unsloth/Qwen4-35B-A3B-GGUF · UD-Q4_K_XL | [Shard 1](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/400b9113d44de8dfb8541a690aebbeaf8f597d3b/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf?download=true) and, as shard 2, ISTA-DASLab's [BF16 n-gram table](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/5ad37d0645bfce69cab202c1077fad1243e25bed/ngram/Qwen4-35B-A3B-ngram-BF16.gguf?download=true), saved under the shard 2 name |
+   | unsloth/Qwen4-35B-A3B-GGUF · UD-Q6_K_XL (the Qwen4 app's default) | [Shard 1](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/400b9113d44de8dfb8541a690aebbeaf8f597d3b/UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf?download=true) and, as shard 2, ISTA-DASLab's [BF16 n-gram table](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/5ad37d0645bfce69cab202c1077fad1243e25bed/ngram/Qwen4-35B-A3B-ngram-BF16.gguf?download=true), saved under the shard 2 name |
    | unsloth/Qwen3.6-35B-A3B-GGUF · UD-Q6_K_XL | [Single GGUF](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF/resolve/main/Qwen3.6-35B-A3B-UD-Q6_K_XL.gguf?download=true) |
    | ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF · IQ3_S | [Single GGUF](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF/resolve/f0da1097633dd7c2f5733e4077cff861be122245/Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf?download=true) (the revision the wizard pins) |
 

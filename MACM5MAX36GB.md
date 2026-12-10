@@ -6291,6 +6291,50 @@ both; `f16` against itself gave KLD 0 in each case:
 The difference does not grow from 8k to 32k. Not measured: contexts beyond 32k, answers through the
 router. Scripts and results: `/Volumes/Data/moeshift-scratch/ink-kv/` (`kv.sh`, `kv.out`, logs).
 
+## Qwen4 n-gram table type (uncommitted)
+
+Qwen4's per-layer n-gram embedding (`per_layer_token_embd`, 160,003,584 x 128, shard 2) is stored in
+the checkpoint at BF16. ISTA-DASLab ship it as BF16 (40.96 GB, recommended, all their results) or
+Q8_0 (21.76 GB). The Qwen4 app uses unsloth's shard 2: **Q8_0** for Q6 and Q8, byte for byte ISTA's
+Q8_0 table (same SHA-256), and **IQ4_NL** (11.52 GB) for Q4. The table is read row by row from the
+SSD (`llama_ssd_rows`, uncached 16 KiB pages), so its type costs no memory.
+
+Each comparison uses the same shard 1 (December 7 revision) and experts; only shard 2 differs.
+`llama-perplexity`, 2,048-token chunks, the BF16 table as the reference:
+
+| Table | Text | Q6: mean KLD | Q6: same top token | Q4: mean KLD | Q4: same top token | PPL / PPL(BF16), Q6 |
+|---|---|---:|---:|---:|---:|---|
+| Q8_0 | prose | 0.0178 | 96.8% | 0.0172 | 97.1% | 1.0046 ± 0.0023 |
+| Q8_0 | code | 0.0105 | 98.3% | 0.0101 | 98.4% | 0.9999 ± 0.0017 |
+| IQ4_NL | prose | 0.0353 | 95.4% | 0.0354 | 95.5% | 1.0089 ± 0.0034 |
+| IQ4_NL | code | 0.0329 | 97.0% | 0.0327 | 97.1% | 1.0107 ± 0.0031 |
+
+Controls on prose: Q6 with the BF16 table against itself, KLD 0; Q4 weights against Q6 weights, both
+with the BF16 table, KLD 0.0456 (94.7% same top token). The table's effect is the same with either
+quant, and the IQ4_NL table alone costs about three quarters of the step from Q6 to Q4 weights, the
+Q8_0 table about 40%. Perplexity moves by 1% at most. With BF16, perplexity was 2.5340 (Q6) and 2.5380
+(Q4) on prose, 1.4188 and 1.4200 on code.
+
+**Speed.** Q6 with the app profile (built-in MTP), both stripped GGUFs and the experts on the
+internal SSD, greedy, effort none: 8 short prompts (128 tokens each) and a 10,691-token prompt. Each
+lookup still reads one 16 KiB page (a BF16 row is 256 bytes), so the type should not matter:
+
+| Table | Short prompts | 10.7k-token prompt | Peak footprint |
+|---|---:|---:|---:|
+| BF16 | 43.8, 44.1 tok/s | 1,105, 1,100 tok/s | 9.98 GB |
+| Q8_0 | 42.2, 43.3, 42.4 tok/s | 1,105, 1,103, 1,101 tok/s | 9.98–10.02 GB |
+
+The first BF16 run, right after writing its 44 GB GGUF, had cold caches (35.5 tok/s, 161 GB read
+from the SSD against 81–90 GB) and is left out. Repeats with the same table gave identical answers;
+the two tables gave different answers on 6 of the 9 prompts.
+
+**Adopted.** The Qwen4 app downloads ISTA-DASLab's BF16 table (pinned revision `5ad37d0`) as each
+quant's second shard and names the stripped GGUF `<stem>-ngram-bf16-les.gguf`, so folders prepared
+with unsloth's table are set up again. Disk: the stripped Q6 GGUF is 44.1 GB instead of 24.9 GB.
+Not measured: benchmarks, Q8 with the BF16 table. Scripts and results:
+`/Volumes/Data/moeshift-scratch/qwen4/ngram-bf16/` (`get.sh`, `kld.sh`, `ctrl.sh`, `speed.py`,
+`*.out`, logs).
+
 ## Not tested
 
 - Prompt lengths other than 313–6,060 and 12,121 tokens (see the P1 and P2

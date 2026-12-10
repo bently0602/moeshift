@@ -10,12 +10,21 @@ the engine with the settings measured on a Mac Studio with M5 Max and 36 GB
 | MoEShift A3B | Qwen3.6 35B A3B, unsloth UD-Q6_K_XL, with a DSpark draft model | 32.4 GB | 32.4 GB | 8081 |
 | MoEShift Flash Next Coder | Qwen 3.8 Flash Next Coder, ISTA-DASLab GSQ-RCO, 256 of 512 experts | 58.4 GB | 58.4 GB | 8082 |
 | MoEShift Inkling | Inkling 2 Mini, ISTA-DASLab GSQ-RCO IQ3_S, with a DSpark draft model | 11.8 GB | 11.8 GB | 8083 |
-| MoEShift Qwen4 | Qwen4-35B-A3B, unsloth UD-Q6_K_XL by default | 52.2 GB | 52.2 GB | 8084 |
+| MoEShift Qwen4 | Qwen4-35B-A3B, unsloth UD-Q6_K_XL by default, with ISTA-DASLab's BF16 n-gram table | 71.4 GB | 71.4 GB | 8084 |
 
 Qwen4 starts with **Q6** selected. Choose Q4, Q6, or Q8 under **Quantization** while the
 engine is stopped or during setup. The app remembers the choice, finds existing prepared files
 and downloads only the selected quant when you click **Download and Prepare**. All three use
 the model ID `qwen4` on port 8084 by default.
+
+The Qwen4 app downloads the model's second shard, its per-layer n-gram table, from ISTA-DASLab's
+repository at BF16, the checkpoint's precision (41.0 GB), and saves it under the unsloth quant's shard
+name; Q4, Q6 and Q8 use the same table (65.7, 71.4 and 81.5 GB in all). Unsloth's own second shard
+stores the table as IQ4_NL (Q4) or Q8_0 (Q6, Q8), which changed the next-token probabilities by
+about three quarters (IQ4_NL) or 40% (Q8_0) as much as going from Q6 to Q4 weights, with perplexity
+within 1.1%. The table is read from the SSD row by row and takes no memory; generation and prompt
+speed were the same with BF16. A folder prepared with
+unsloth's table is set up again. See [measurements](../MACM5MAX36GB.md#qwen4-n-gram-table-type-uncommitted).
 
 In the Qwen4 app, stop the engine, choose **Drafting**, then click **Start**. **Undrafted**
 generates one target token at a time. **Built-in MTP** uses the prediction head in the model

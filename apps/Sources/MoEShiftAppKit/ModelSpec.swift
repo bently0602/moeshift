@@ -5,8 +5,14 @@ public struct ModelFile: Sendable {
     public let remotePath: String
     public let size: Int64
     public let sha256: String
+    /// The name it is saved under, when that is not the remote one: a shard taken from another
+    /// repository must carry the model's shard name for the GGUF loader to find it.
+    public var localName: String? = nil
+    /// The repository and revision it comes from, when not the spec's.
+    public var repo: String? = nil
+    public var revision: String? = nil
 
-    public var name: String { (remotePath as NSString).lastPathComponent }
+    public var name: String { localName ?? (remotePath as NSString).lastPathComponent }
 }
 
 /// A file the profile loads besides the model, pinned to the tested version: a speculative draft model
@@ -74,13 +80,19 @@ public struct ModelSpec: Sendable {
             first = (40_530_169_952, "30782cc438e6bf541166a1794252426276413fcb038ad1acd742ebc543011ee8")
             experts = 35_836_133_376
         }
+        // Shard 2 is the per-layer n-gram table, the same for every quant. Unsloth's is IQ4_NL (Q4) or
+        // Q8_0 (Q6, Q8); ISTA-DASLab's BF16 copy is the checkpoint's values, saved under the shard's name.
+        // Against it, Q8_0 gave mean KLD 0.010-0.018 and IQ4_NL 0.033-0.035, where Q4 against Q6 weights
+        // is 0.046 (MACM5MAX36GB.md, Qwen4 n-gram table type).
         let files = [
             ModelFile(remotePath: "UD-\(level)_K_XL/\(stem)-00001-of-00002.gguf",
                       size: first.0, sha256: first.1),
-            ModelFile(remotePath: "UD-\(level)_K_XL/\(stem)-00002-of-00002.gguf",
-                      size: quant == .q4 ? 11_520_258_240 : 21_760_487_616,
-                      sha256: quant == .q4 ? "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
-                                           : "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"),
+            ModelFile(remotePath: "ngram/Qwen4-35B-A3B-ngram-BF16.gguf",
+                      size: 40_960_917_696,
+                      sha256: "7acac59cc1bc60d702b85cb99bee81f9912a011b91e6051f836af5d45f70ad49",
+                      localName: "\(stem)-00002-of-00002.gguf",
+                      repo: "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+                      revision: "5ad37d0645bfce69cab202c1077fad1243e25bed"),
         ]
         return ModelSpec(
             alias: "qwen4",
@@ -88,11 +100,12 @@ public struct ModelSpec: Sendable {
             repo: "unsloth/Qwen4-35B-A3B-GGUF",
             files: files,
             expertBytes: experts,
-            strippedName: "\(stem)-les.gguf",
+            // A new name, so a folder prepared with unsloth's table is set up again.
+            strippedName: "\(stem)-ngram-bf16-les.gguf",
             defaultPort: 8084,
-            tagline: "unsloth UD-\(level)_K_XL",
+            tagline: "unsloth UD-\(level)_K_XL, BF16 n-gram table",
             defaultReasoningEffort: "high",
-            // Dec 7, 2026: Qwen's updated MTP layer (block 40 only; shard 2, the n-gram table, unchanged).
+            // Dec 7, 2026: Qwen's updated MTP layer (block 40 only, in shard 1).
             // Its second and third drafted tokens are accepted far more often, which the profile's
             // two-token drafts need (MACM5MAX36GB.md, Qwen4 MTP update of December 7).
             revision: "400b9113d44de8dfb8541a690aebbeaf8f597d3b",
@@ -112,7 +125,7 @@ public struct ModelSpec: Sendable {
     public var keptBytes: Int64 { expertBytes + strippedBytes }
 
     public func url(for file: ModelFile) -> URL {
-        URL(string: "https://huggingface.co/\(repo)/resolve/\(revision)/\(file.remotePath)?download=true")!
+        URL(string: "https://huggingface.co/\(file.repo ?? repo)/resolve/\(file.revision ?? revision)/\(file.remotePath)?download=true")!
     }
 
     public static let flashNext = ModelSpec(
