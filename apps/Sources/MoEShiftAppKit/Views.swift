@@ -176,6 +176,19 @@ struct MainView: View {
                 .disabled(locked)
                 Text("The longest conversation the engine accepts: prompt, thinking and answer together. Longer requests are refused, and an answer that reaches the limit is cut off. Memory grows with the conversation, so a lower limit caps it.")
                     .font(.caption).foregroundStyle(.secondary)
+                if let kvDefault = model.spec.kvCacheDefault {
+                    Picker("KV cache", selection: Binding(
+                        get: { model.settings.kvCache ?? kvDefault },
+                        set: { model.settings.kvCache = $0 })) {
+                        Text("f16").tag(KVCacheType.f16)
+                        Text("q8_0").tag(KVCacheType.q8_0)
+                    }
+                    .disabled(locked)
+                    Text((model.settings.kvCache ?? kvDefault) == .f16
+                         ? "Stores the conversation's attention cache at full precision. At 128k tokens it uses about 2.3 GB more memory than q8_0, which leaves less room for caching the model's experts."
+                         : "Stores the conversation's attention cache at 8 bits: half the memory of f16, with prompts about 4% slower at 128k tokens. Answers can differ slightly from f16.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 if let vision = model.spec.vision {
                     Toggle("Image input", isOn: $model.settings.imageInput)
                         .disabled(locked)

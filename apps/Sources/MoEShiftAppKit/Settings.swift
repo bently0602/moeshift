@@ -5,6 +5,11 @@ enum Qwen4DraftMode: String, Codable {
     case undrafted, mtp, dflash2
 }
 
+/// The KV cache's type (`cache-type-k` and `cache-type-v`), for an app whose spec offers the choice.
+enum KVCacheType: String, Codable, CaseIterable {
+    case f16, q8_0
+}
+
 enum ChatToolMode: String, Codable, CaseIterable {
     case readOnly, local, all, automatic
 
@@ -53,6 +58,8 @@ public struct AppSettings: Codable, Equatable {
     var quantFolders: [String: String]?
     var draftMode: Qwen4DraftMode = .mtp
     var chatToolMode: ChatToolMode = .readOnly
+    /// The KV cache type, for a spec with `kvCacheDefault`. nil until the user picks one: the spec's.
+    var kvCache: KVCacheType?
 
     /// The built-in tools that change things, added to the profile's read-only ones.
     public static let writeTools = ["exec_shell_command", "write_file", "edit_file", "apply_diff"]
@@ -88,8 +95,8 @@ extension AppSettings {
     private enum LegacyToolKey: String, CodingKey { case chatWriteTools }
 
     /// Settings saved before requireAPIKey existed still load, with the key required; settings saved
-    /// before contextSize, the thinking budgets, webChat, imageInput or chatWriteTools existed load with
-    /// the defaults.
+    /// before contextSize, the thinking budgets, webChat, imageInput, chatWriteTools or kvCache existed
+    /// load with the defaults.
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         modelFolder = try c.decode(String.self, forKey: .modelFolder)
@@ -109,6 +116,7 @@ extension AppSettings {
         quant = try c.decodeIfPresent(Qwen4Quant.self, forKey: .quant)
         quantFolders = try c.decodeIfPresent([String: String].self, forKey: .quantFolders)
         draftMode = try c.decodeIfPresent(Qwen4DraftMode.self, forKey: .draftMode) ?? .mtp
+        kvCache = try c.decodeIfPresent(KVCacheType.self, forKey: .kvCache)
         let legacy = try decoder.container(keyedBy: LegacyToolKey.self)
         let writesAllowed = try legacy.decodeIfPresent(Bool.self, forKey: .chatWriteTools) ?? false
         chatToolMode = try c.decodeIfPresent(ChatToolMode.self, forKey: .chatToolMode)
@@ -350,6 +358,11 @@ enum ConfigWriter {
         }
         args["reasoning-effort"] = settings.reasoningEffort ?? spec.defaultReasoningEffort
         if let size = settings.contextSize { args["ctx-size"] = size }
+        if let kvDefault = spec.kvCacheDefault {
+            let type = (settings.kvCache ?? kvDefault).rawValue
+            args["cache-type-k"] = type
+            args["cache-type-v"] = type
+        }
         for (key, value) in [("reasoning-budget-low", settings.lowBudget), ("reasoning-budget-medium", settings.mediumBudget),
                              ("reasoning-budget-high", settings.highBudget)] {
             guard let value else { continue }

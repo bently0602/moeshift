@@ -6270,6 +6270,27 @@ Scripts and results: `/Volumes/Data/moeshift-scratch/mtpupd/` (`graft.py`, `prep
 `clonepatch.py`, `run.sh`, `analyze.py`) and the JSON in
 `/Volumes/Data/moeshift-scratch/qwen4/exactrows/` (`*-after-*-m1.json`, `-m2`, `-final`).
 
+## Inkling's KV cache type in the app (uncommitted)
+
+MoEShift Inkling now has a **KV cache** setting, `f16` (the app's default) or `q8_0`; the profile in
+`configs/moeshift.json` stays on `q8_0`. Speed and memory are from
+[Inkling at long context](#inkling-at-long-context-where-decode-time-goes-uncommitted-build): at 125k
+tokens `f16` processed prompts 4% faster, generated at the same speed and peaked 2.3 GB higher, which
+came out of the file cache (3–25 GB of expert reads from the SSD against under 1 GB).
+
+**Output.** `q8_0` against `f16` (the reference), the app's prepared IQ3_S files, `llama-perplexity`
+with streamed experts, 8,192-token chunks of `prose.txt` and `code.txt` and one 32,768-token chunk of
+both; `f16` against itself gave KLD 0 in each case:
+
+| Text | Mean KLD | Same top token | PPL(`q8_0`) / PPL(`f16`) |
+|---|---:|---:|---|
+| Prose, 8k | 0.0023 | 98.7% | 1.0007 ± 0.0007 |
+| Code, 8k | 0.0026 | 98.6% | 1.0009 ± 0.0006 |
+| Both, 32k | 0.0025 | 98.6% | 1.0004 ± 0.0005 |
+
+The difference does not grow from 8k to 32k. Not measured: contexts beyond 32k, answers through the
+router. Scripts and results: `/Volumes/Data/moeshift-scratch/ink-kv/` (`kv.sh`, `kv.out`, logs).
+
 ## Not tested
 
 - Prompt lengths other than 313–6,060 and 12,121 tokens (see the P1 and P2

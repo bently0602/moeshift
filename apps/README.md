@@ -61,6 +61,16 @@ start the model reads pictures attached in the web chat or sent by a client, for
 memory at most while the engine runs. Off, the engine is text only and loads nothing extra. See
 [measurements](../MACM5MAX36GB.md#image-input-for-inkling-uncommitted).
 
+MoEShift Inkling also has a **KV cache** setting: **f16** (the default) or **q8_0**, the type of the
+attention cache that grows with the conversation. The app starts the engine with f16 even though
+the Inkling profile in `configs/moeshift.json` uses q8_0. Measured at 125k tokens of context: f16
+processed prompts 4% faster (435 against 417 tok/s), generated at the same speed, and peaked at
+12.4 GB against 10.1 GB. That extra memory comes out of the file cache, so those runs read 3–25 GB
+of experts from the SSD, against under 1 GB with q8_0. The two types can give slightly different
+output: against f16, q8_0 gave a mean KL divergence of 0.0025 and the same next token 98.6% of the
+time at 8k and 32k tokens, with perplexity within 0.1%. Change it while the engine is stopped. See
+[measurements](../MACM5MAX36GB.md#inklings-kv-cache-type-in-the-app-uncommitted).
+
 ## Build
 
 Requires Apple Silicon, macOS 14 or later, the Apple Command Line Tools (`xcode-select --install`)
@@ -177,7 +187,7 @@ GGUF, run setup from it and delete the original shards once the stripped GGUF is
   output: Flash Next's `short.json` and `long.json` gave byte-identical replies at 16k and 128k, at
   the same speed. Change it while the engine is stopped.
 - Everything else is fixed: n-gram drafting on repeated text (and the A3B and Inkling draft models)
-  and the cache settings of each profile.
+  and the cache settings of each profile, except Inkling's KV cache type (see above).
 
 Settings and the generated engine configuration are in
 `~/Library/Application Support/MoEShift/<model>/` (mode 0600, since they hold the API key). The
@@ -201,7 +211,8 @@ folder), waits until the model is loaded, sends one Anthropic Messages request t
 Anthropic URL (with the key in `x-api-key` when one is required), checks that the web chat page
 answers at the base URL (or, with `--no-web-chat`, that nothing does), checks that `/props` reports
 image support exactly when Image input is on and its encoder is in the model folder (`--image-input`
-turns it on; for an app with an encoder, a missing one starts downloading) and stops it, or prints
+turns it on; for an app with an encoder, a missing one starts downloading; `--kv-cache f16|q8_0`
+sets Inkling's KV cache type) and stops it, or prints
 the error the window would show. When sharing, it checks that a request without a key on a network
 address is refused only if the key is required. With `--switch-port` it first restarts the engine
 on port M, as the port field does, and checks that only M answers.

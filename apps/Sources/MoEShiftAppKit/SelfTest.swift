@@ -2,9 +2,9 @@ import Foundation
 
 /// Headless checks of the app's non-UI paths, run from a built bundle:
 ///
-///   <App>.app/Contents/MacOS/<exe> --selftest-engine [--port N] [--draft-mode MODE] [--lan | --local] [--no-web-chat] [--write-tools] [--model-folder DIR] [--image-input] [--switch-port M]
+///   <App>.app/Contents/MacOS/<exe> --selftest-engine [--port N] [--draft-mode MODE] [--lan | --local] [--no-web-chat] [--write-tools] [--model-folder DIR] [--image-input] [--kv-cache f16|q8_0] [--switch-port M]
 ///       starts the engine with the saved settings (and this port, shared on the network with the
-///       saved API key, or this model folder, or image input on), waits until the model is loaded,
+///       saved API key, or this model folder, image input on or this KV cache type), waits until the model is loaded,
 ///       checks what /props reports for images, stops it. With --switch-port, it first
 ///       enters port M as the port field does, restarts the engine on it and checks that only M answers.
 ///   <App>.app/Contents/MacOS/<exe> --selftest-prepare MODEL_FOLDER DOWNLOAD_FOLDER [SOURCE_GGUF]
@@ -64,6 +64,13 @@ enum SelfTest {
             model.settings.lowBudget = low
             model.settings.mediumBudget = medium
             model.settings.highBudget = high == -1 ? nil : high
+        }
+        if let i = args.firstIndex(of: "--kv-cache"), i + 1 < args.count {
+            guard model.spec.kvCacheDefault != nil, let type = KVCacheType(rawValue: args[i + 1]) else {
+                print("selftest: --kv-cache takes f16 or q8_0, in an app that offers the KV cache setting")
+                return 1
+            }
+            model.settings.kvCache = type
         }
         if let i = args.firstIndex(of: "--context"), i + 1 < args.count, let size = Int(args[i + 1]) {
             guard AppSettings.contextSizes.contains(size) else {

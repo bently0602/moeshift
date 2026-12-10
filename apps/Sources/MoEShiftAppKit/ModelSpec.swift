@@ -43,6 +43,9 @@ public struct ModelSpec: Sendable {
     public var draft: PinnedFile? = nil
     /// The vision encoder for image input, downloaded when the user turns image input on, or nil.
     public var vision: PinnedFile? = nil
+    /// The KV cache type the app starts with, for a spec whose app lets the user choose it; nil keeps
+    /// the profile's `cache-type-k`/`cache-type-v` with no choice offered.
+    var kvCacheDefault: KVCacheType? = nil
 
     public var dflash2: PinnedFile? = nil
 
@@ -207,7 +210,10 @@ public struct ModelSpec: Sendable {
             revision: "f0da1097633dd7c2f5733e4077cff861be122245",
             file: ModelFile(remotePath: "mmproj-Inkling-2-Mini-BF16.gguf",
                             size: 641_806_176,
-                            sha256: "4f8608d079a581c585b502b456630d935066e2382c53aa4b2aef0a231505b4ba")))
+                            sha256: "4f8608d079a581c585b502b456630d935066e2382c53aa4b2aef0a231505b4ba")),
+        // f16 by default in the app; the profile keeps q8_0 (MACM5MAX36GB.md, Inkling at long context:
+        // f16 gave 4% faster prompts at 125k tokens, the same generation speed, 2.3 GB more peak memory).
+        kvCacheDefault: .f16)
 }
 
 enum Qwen4Quant: String, Codable, CaseIterable {
