@@ -117,7 +117,9 @@ In any client that supports an OpenAI-compatible API, enter:
 
 The API serves `/v1/models`, `/v1/chat/completions`, `/v1/completions`, `/v1/responses` (OpenAI
 Responses) and `/v1/messages` with `/v1/messages/count_tokens` (Anthropic Messages); other paths
-answer `File Not Found`, and the log names them (`no endpoint for POST …`). When the configuration
+answer `File Not Found`, and the log names them (`no endpoint for POST …`). `/v1/models` gives each
+model's context limit as `context_length` (its `ctx-size`), so that clients can size their history
+before the model loads; a profile without `ctx-size` omits it. When the configuration
 has one model, requests that name another model or none use it; with several, an unknown name
 answers `Unknown model`. MoEShift handles one
 inference request at a time and listens only on localhost unless the configuration sets another

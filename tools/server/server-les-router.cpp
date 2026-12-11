@@ -403,10 +403,19 @@ int run_les_router(const char * config_path, const volatile std::sig_atomic_t & 
         http.get("/health", [](const server_http_req &) {
             return reply(200, {{"status", "ok"}});
         });
-        http.get("/v1/models", [&aliases](const server_http_req &) {
+        // Each model's context limit, so that clients can size their history without loading
+        // the model; the worker has one slot, so the slot's limit is ctx-size. Without ctx-size
+        // (or with 0) the worker uses the model's own limit, which the router does not know.
+        http.get("/v1/models", [&aliases, &models](const server_http_req &) {
             json data = json::array();
             for (const auto & alias : aliases) {
-                data.push_back({{"id", alias}, {"object", "model"}, {"owned_by", "local"}, {"created", 0}});
+                json model = {{"id", alias}, {"object", "model"}, {"owned_by", "local"}, {"created", 0}};
+                const auto & args = models.at(alias).at("args");
+                const int context = args.contains("ctx-size") ? std::atoi(scalar(args.at("ctx-size")).c_str()) : 0;
+                if (context > 0) {
+                    model["context_length"] = context;
+                }
+                data.push_back(model);
             }
             return reply(200, {{"object", "list"}, {"data", data}});
         });
