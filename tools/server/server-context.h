@@ -82,6 +82,10 @@ struct server_context {
     // register a callback to be called when sleeping state changes
     // must be set before load_model() is called
     void on_sleeping_changed(std::function<void(bool)> callback);
+
+    // register a callback called on the main thread when a request starts and before each
+    // batch is decoded; must be set before start_loop() is called
+    void on_decode(std::function<void()> callback);
 };
 
 

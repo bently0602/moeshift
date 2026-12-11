@@ -1,6 +1,6 @@
 # MoEShift apps
 
-Five small Mac apps, one per model. Each downloads and prepares its model, then starts and stops
+Six small Mac apps, one per model. Each downloads and prepares its model, then starts and stops
 the engine with the settings measured on a Mac Studio with M5 Max and 36 GB
 ([measurements](../MACM5MAX36GB.md)):
 
@@ -11,6 +11,7 @@ the engine with the settings measured on a Mac Studio with M5 Max and 36 GB
 | MoEShift Flash Next Coder | Qwen 3.8 Flash Next Coder, ISTA-DASLab GSQ-RCO, 256 of 512 experts | 58.4 GB | 58.4 GB | 8082 |
 | MoEShift Inkling | Inkling 2 Mini, ISTA-DASLab GSQ-RCO IQ3_S, with a DSpark draft model | 11.8 GB | 11.8 GB | 8083 |
 | MoEShift Qwen4 | Qwen4-35B-A3B, unsloth UD-Q6_K_XL by default, with ISTA-DASLab's BF16 n-gram table | 71.4 GB | 71.4 GB | 8084 |
+| MoEShift Inkling Unbound | Inkling 2 Mini Unbound v3.1 (nokeep), Q4_K_M, with Inkling's DSpark draft model | 18.2 GB | 18.2 GB | 8085 |
 
 Qwen4 starts with **Q6** selected. Choose Q4, Q6, or Q8 under **Quantization** while the
 engine is stopped or during setup. The app remembers the choice, finds existing prepared files
@@ -79,6 +80,20 @@ of experts from the SSD, against under 1 GB with q8_0. The two types can give sl
 output: against f16, q8_0 gave a mean KL divergence of 0.0025 and the same next token 98.6% of the
 time at 8k and 32k tokens, with perplexity within 0.1%. Change it while the engine is stopped. See
 [measurements](../MACM5MAX36GB.md#inklings-kv-cache-type-in-the-app-uncommitted).
+
+MoEShift Qwen4 has the same **KV cache** setting, also **f16** by default, as in its profile. On
+Q6, against f16, q8_0 gave a mean KL divergence of 0.010–0.016 and the same next token
+97.0–97.8% of the time at 8k and 32k tokens (Inkling: 0.0025 and 98.6%), with perplexity within
+0.3%. f16 peaked 0.2 GB higher on a 24k-token document and 1.8 GB higher at 125k tokens (18.1
+against 16.3 GB). Speeds stayed within 6% either way. With either type, MTP drafting gives exactly
+the undrafted text. Against full-precision attention, f16 is the closer of the two (mean KL divergence
+0.007–0.013 against 0.009–0.016). Graded tasks did not show the difference: the same 38-prompt
+scores, and 19 of 27 sampled Roman-numeral answers passing against 22 of 27 (not significant). See
+[measurements](../MACM5MAX36GB.md#qwen4s-kv-cache-type-in-the-app-uncommitted).
+
+MoEShift Inkling Unbound runs a third party's version of Inkling 2 Mini with its refusals removed and three rounds of training on its own answers (`nokeepai/Inkling-2-Mini-Unbound-GGUF`, v3.1, pinned revision). **It follows harmful instructions**, and its makers advise against giving it to others without your own safeguards. It has Inkling's architecture, tokenizer and chat template, so it uses Inkling's settings, DSpark draft model and vision encoder. Against the Inkling app on the same prompts it passed the same graded checks, thought about 60% less and finished sooner, but generated 13% slower and started replies about twice as late: its experts (16.3 GB) are larger than the automatic file cache limit (see below). It uses 1.3 GB more memory at peak. See [measurements](../MACM5MAX36GB.md#file-cache-limit-uncommitted).
+
+Every app has a **File cache limit** setting: **Automatic** (the default, a third of memory: 12.9 GB on a 36 GB Mac), **Off**, or 16, 18, 20 or 24 GB. When the model's experts are no larger than the limit, prompt processing reads them through macOS's file cache, so they stay in memory between prompts and replies start sooner; larger experts are read from the SSD on every prompt and only generation keeps them cached. The caption under the setting says which applies to the installed model. With Automatic the engine starts exactly as before: Inkling's 9.5 GB of experts fit, and the other models' 22–43 GB are far larger than any setting. A model whose experts are a little over 12.9 GB can gain from a higher limit: Inkling 2 Mini Unbound Q4_K_M (16.3 GB) started replies 12–19% sooner at 18 GB, with the same answers and no more memory pressure. A limit above the memory left free by the engine and other apps makes prompts push out the experts generation needs. Change it while the engine is stopped. See [measurements](../MACM5MAX36GB.md#file-cache-limit-uncommitted).
 
 ## Build
 
@@ -196,7 +211,7 @@ GGUF, run setup from it and delete the original shards once the stripped GGUF is
   output: Flash Next's `short.json` and `long.json` gave byte-identical replies at 16k and 128k, at
   the same speed. Change it while the engine is stopped.
 - Everything else is fixed: n-gram drafting on repeated text (and the A3B and Inkling draft models)
-  and the cache settings of each profile, except Inkling's KV cache type (see above).
+  and the cache settings of each profile, except the KV cache type of Inkling and Qwen4 (see above).
 
 Settings and the generated engine configuration are in
 `~/Library/Application Support/MoEShift/<model>/` (mode 0600, since they hold the API key). The
@@ -221,7 +236,7 @@ Anthropic URL (with the key in `x-api-key` when one is required), checks that th
 answers at the base URL (or, with `--no-web-chat`, that nothing does), checks that `/props` reports
 image support exactly when Image input is on and its encoder is in the model folder (`--image-input`
 turns it on; for an app with an encoder, a missing one starts downloading; `--kv-cache f16|q8_0`
-sets Inkling's KV cache type) and stops it, or prints
+sets the KV cache type of Inkling or Qwen4) and stops it, or prints
 the error the window would show. When sharing, it checks that a request without a key on a network
 address is refused only if the key is required. With `--switch-port` it first restarts the engine
 on port M, as the port field does, and checks that only M answers.

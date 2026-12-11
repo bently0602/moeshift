@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <cmath>
 #include <climits>
 #include <cstdarg>
 #include <fstream>
@@ -2315,6 +2316,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params, int value) {
             if (value < 0) throw std::invalid_argument("moe-decode-bank must be nonnegative");
             params.les_decode_bank = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--moe-file-cache-limit"}, "GB",
+        "LES: prompt processing reads the expert files through the file cache when they total at most this many GB\n"
+        "(10^9 bytes); larger experts are read around it, so only generation reads fill it. 0: never (default: a third of memory)",
+        [](common_params & params, const std::string & value) {
+            const double gb = std::stod(value);
+            if (!std::isfinite(gb) || gb < 0) throw std::invalid_argument("moe-file-cache-limit must be a nonnegative number of GB");
+            params.les_file_cache_limit_gb = gb;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(

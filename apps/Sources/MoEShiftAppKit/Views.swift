@@ -184,11 +184,20 @@ struct MainView: View {
                         Text("q8_0").tag(KVCacheType.q8_0)
                     }
                     .disabled(locked)
-                    Text((model.settings.kvCache ?? kvDefault) == .f16
-                         ? "Stores the conversation's attention cache at full precision. At 128k tokens it uses about 2.3 GB more memory than q8_0, which leaves less room for caching the model's experts."
-                         : "Stores the conversation's attention cache at 8 bits: half the memory of f16, with prompts about 4% slower at 128k tokens. Answers can differ slightly from f16.")
+                    Text(model.spec.kvCacheCaptions[model.settings.kvCache ?? kvDefault] ?? "")
                         .font(.caption).foregroundStyle(.secondary)
                 }
+                Picker("File cache limit", selection: Binding(
+                    get: { model.settings.fileCacheLimit ?? model.spec.fileCacheLimitDefault },
+                    set: { model.settings.fileCacheLimit = $0 })) {
+                    ForEach(AppSettings.fileCacheLimits, id: \.self) { limit in
+                        Text(fileCacheLimitLabel(limit)).tag(limit)
+                    }
+                }
+                .disabled(locked)
+                Text(fileCacheLimitCaption(model.settings.fileCacheLimit ?? model.spec.fileCacheLimitDefault,
+                                           experts: model.spec.expertBytes))
+                    .font(.caption).foregroundStyle(.secondary)
                 if let vision = model.spec.vision {
                     Toggle("Image input", isOn: $model.settings.imageInput)
                         .disabled(locked)
@@ -254,6 +263,25 @@ struct MainView: View {
 func budgetLabel(_ tokens: Int?) -> String {
     guard let tokens else { return "no limit" }
     return "up to \(tokens.formatted()) tokens"
+}
+
+/// "Automatic (12.9 GB)", "Off" or "16 GB", for the file cache limit picker.
+func fileCacheLimitLabel(_ limit: Int) -> String {
+    switch limit {
+    case AppSettings.automaticFileCacheLimit:
+        return "Automatic (\(formatBytes(AppSettings.automaticFileCacheBytes)))"
+    case 0: return "Off"
+    default: return "\(limit) GB"
+    }
+}
+
+/// What the file cache limit does for experts of this size.
+func fileCacheLimitCaption(_ limit: Int, experts: Int64) -> String {
+    let bytes = limit == AppSettings.automaticFileCacheLimit ? AppSettings.automaticFileCacheBytes : Int64(limit) * 1_000_000_000
+    if experts <= bytes {
+        return "Prompts read the model's experts (\(formatBytes(experts))) through macOS's file cache, so they stay in memory between prompts and replies start sooner. Other apps can take that memory back when they need it."
+    }
+    return "The model's experts (\(formatBytes(experts))) are larger than the limit, so prompts read them from the SSD each time and only generation keeps them in the file cache. A limit above the memory left free by the engine and your other apps would make prompts push out the experts generation needs."
 }
 
 /// The thinking tokens that Low, Medium and High stand for, for this app's Thinking setting and for

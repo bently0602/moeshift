@@ -147,7 +147,7 @@ MoEShift to apply it.
 | `args.prefill-max-tokens` | `3072` | Amount of prompt text processed per batch. Smaller batches reduce peak working memory; larger batches can improve prompt-processing speed. |
 | `env.LLAMA_MOE_PROTECTED_SLOTS` | `24` | Extra experts kept in memory while generating replies. More slots can reduce SSD reads and improve speed, using more RAM; fewer slots save RAM. |
 | `args.threads` | `10` | CPU threads available to inference. More threads can help CPU work but compete with other apps; more is not always faster. |
-| `env.LLAMA_GPU_KEEPALIVE` | `1` | Keeps the GPU active to reduce wake-up delays. Set to `0` to reduce idle GPU activity and power use, but expect lower speeds. |
+| `env.LLAMA_GPU_KEEPALIVE` | `1` | Keeps the GPU active while the model works, to reduce wake-up delays. It pauses 30 seconds after the last request (`LLAMA_GPU_KEEPALIVE_IDLE_S`), so an idle engine lets the GPU rest. Set to `0` to turn it off, but expect lower speeds. |
 | `env.LLAMA_MOE_QUIET` | `1` | Keeps expert diagnostics out of Terminal. Set to `0` for more detail when investigating a problem. |
 | `port` | `8080` | Change this if another application already uses the port; use the same port in your client. |
 

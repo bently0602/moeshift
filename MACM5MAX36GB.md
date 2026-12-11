@@ -128,7 +128,7 @@ values on this Mac. See `configs/README.md` for the full reference.
 |---|---|---|---|
 | `args.prefill-max-tokens` | **`6144`** | `3072` | **Measured.** Prompt processing was 33% faster for a 6,060-token prompt, because the 40 GB of experts are read once per prompt instead of twice. Peak process memory was 0.3 GB higher. Prompts up to 6,144 tokens are processed in one batch; longer prompts are split. Larger values were not tested. |
 | `args.cache-type-k`, `args.cache-type-v` | **`f16`** | `q8_0` | **Superseded: `config-source.json` uses `q8_0` again** ([X1](#kv-cache-type-and-the-indexer-cache-x1): with `f16` the indexer cache overflowed at long context; `q8_0` halves the KV memory). **Measured.** Prompt processing was 3.2% faster; generation did not change. The KV cache uses 24 KiB per token instead of about 12.8 KiB: about 70 MiB more for a 6,000-token prompt, and about 0.7 GiB more at the full 65,536-token context. Output differs slightly from `q8_0`; quality was not compared. |
-| `env.LLAMA_GPU_KEEPALIVE` | `1` | `1` | **Measured.** With `0`, prompt processing did not change, but generation was 22% slower. Keep `1`. It runs a small GPU job about 148 times per second while MoEShift runs, including when idle. |
+| `env.LLAMA_GPU_KEEPALIVE` | `1` | `1` | **Measured.** With `0`, prompt processing did not change, but generation was 22% slower. Keep `1`. It runs a small GPU job about 148 times per second while MoEShift computes; since December 11 it pauses 30 seconds after the last request ([measurements](#gpu-keepalive-pauses-when-idle-uncommitted)). |
 | `env.LLAMA_MOE_QUIET` | `1` | `1` | `0` prints expert-loading diagnostics (`prefill #…`, `pmgmt`, `pread_wall`) to the terminal. Use it for investigation only; diagnostics are not written to files. |
 | `args.moe-prefill-bank` | `512` | `512` | Not tested. The model has 512 experts per layer, and a long prompt uses almost all of them, so the bank holds a whole layer. |
 | `args.moe-decode-bank` | `0` | `0` | Not tested. |
@@ -6291,6 +6291,126 @@ both; `f16` against itself gave KLD 0 in each case:
 The difference does not grow from 8k to 32k. Not measured: contexts beyond 32k, answers through the
 router. Scripts and results: `/Volumes/Data/moeshift-scratch/ink-kv/` (`kv.sh`, `kv.out`, logs).
 
+## Qwen4's KV cache type in the app (uncommitted)
+
+MoEShift Qwen4 now has Inkling's **KV cache** setting, `f16` (the app's default) or `q8_0`, for every
+quant, and the profile in `configs/moeshift.json` now uses `f16` too (it used `q8_0`). The indexer's key cache is `bf16`
+with either type. `bf16` for the main cache is not offered: it takes `f16`'s memory with `q8_0`'s
+8 significant bits, and the main keys are cached after their norm, so they stay inside `f16`'s range.
+In the first precision check (against the flash-attention-off reference, which turned out about as
+far from exact as `f16`; `prec.sh`), `bf16` gave mean KLD 0.0164, 0.0123 and 0.0106 on prose 8k,
+code 8k and both 32k, against 0.0132, 0.0107 and 0.0084 for `f16` and 0.0156, 0.0136 and 0.0103
+for `q8_0`: no better than `q8_0` at twice its memory.
+Measured 2026-12-10 on UD-Q6_K_XL, the app's default quant, with the current build, the app profile
+(MTP, two proposals) and the experts on the internal SSD.
+
+**Output.** `q8_0` against `f16` (the reference), `llama-perplexity` with streamed experts, 8,192-token
+chunks of `prose.txt` and `code.txt` and one 32,768-token chunk of `both2.txt` (Inkling's `both.txt`,
+60,864 Qwen4 tokens, plus the 24k-token recall document, as perplexity needs twice the context);
+`f16` against itself gave KLD 0 in each case:
+
+| Text | Mean KLD | Same top token | ln(PPL(`q8_0`) / PPL(`f16`)) |
+|---|---:|---:|---:|
+| Prose, 8k | 0.0162 | 96.98% | 0.0025 ± 0.0024 |
+| Code, 8k | 0.0136 | 97.78% | 0.0015 ± 0.0022 |
+| Both, 32k | 0.0103 | 97.63% | 0.0028 ± 0.0016 |
+
+That is 4–7 times Inkling's divergence for the same change (0.0023–0.0026), and about a third of Q4
+against Q6 weights (0.046). Perplexity did not change measurably: the control runs (`f16` against
+itself) show a bias of 0.0005–0.0009 in this column from the stored reference.
+
+**Speed and memory, short prompts.** The eight greedy prompts of the
+[exact-check measurement](#qwen4-mtp-checks-that-match-undrafted-decoding) (effort none, 128-token
+cap), two rounds in opposite order:
+
+| | `q8_0` | `f16` |
+|---|---:|---:|
+| Undrafted tok/s | 32.7 / 33.3 | 33.4 / 33.7 |
+| MTP tok/s | 39.0 / 39.0 | 38.6 / 38.6 |
+| Accepted / proposed | 448/587 | 449/608 |
+| Peak worker GiB, undrafted / MTP | 6.69 / 8.05 | 6.72 / 8.09 |
+| Answers equal to undrafted, MTP | 8/8 | 8/8 |
+
+Each type repeated its own text in both rounds, and with either type MTP matched undrafted decoding
+on all eight answers. Between the types, five of eight answers differ, each first at a word
+choice ("a target value" against "target"; "**rejected rollback**" against "\"rejected rollback\"").
+
+**Long documents,** one fresh worker per request, greedy, effort none, 512-token cap, single runs.
+GB is the macOS physical footprint (10^9 bytes):
+
+| Document, type | Prompt s | Decode tok/s | Peak GB | After GB | Codes in answer |
+|---|---:|---:|---:|---:|---:|
+| 24,181 tokens, `q8_0` | 25.7 | 37.5 | 9.34 | 8.63 | 3 / 3 |
+| 24,181 tokens, `f16` | 25.6 | 39.7 | 9.58 | 8.87 | 3 / 3 |
+| 124,916 tokens, `q8_0` | 253.9 | 31.5 | 16.35 | 10.87 | 3 / 3 |
+| 124,916 tokens, `f16` | 262.1 | 30.2 | 18.14 | 12.13 | 3 / 3 |
+
+At 125k, `f16` ran first; prompt and decode differ by 3–4% in opposite directions at 24k and 125k,
+which single runs do not separate from noise. System swap did not grow in any run. Both types
+read 400–440 GB from the SSD for the 125k prompt: Q6's 27 GB of experts are read past the file
+cache for every 6,144-token prefill batch.
+
+**Graded tasks.** The sampled Roman-numeral task (effort high, 8,192-token cap, executable grader),
+seeds 1–9, a fresh worker per answer, the types alternating; and the 38 prompts
+([inkling_vs_coder.md](inkling_vs_coder.md), effort medium, one run each, `q8_0` first):
+
+| | `q8_0` | `f16` |
+|---|---:|---:|
+| Roman numerals, seeds 1–9 passing | 8/9 | 5/9 |
+| Roman numerals, seeds 10–27 passing | 14/18 | 14/18 |
+| Roman numerals, all 27 seeds | 22/27 | 19/27 |
+| 38 prompts: facts / code / tool calls | 12/12, 8/9, 3/3 | 12/12, 8/9, 3/3 |
+| 38 prompts: failed code task | expression evaluator | Roman numerals |
+| 38 prompts: tokens, time | 44,597, 1,167 s | 44,823, 1,174 s |
+| 38 prompts: median tok/s, median prompt s | 40.7, 0.92 | 39.2, 0.94 |
+| 38 prompts: drafts accepted | 62.9% | 62.2% |
+| 38 prompts: peak footprint / system rise GB | 11.8 / 13.4 | 11.9 / 14.8 |
+
+The four `f16` Roman failures each reject a valid numeral ("I", "VI", "IX") or accept an invalid one
+("MMMD"); the `q8_0` failure converts 4 wrongly. 8/9 against 5/9 was not significant (Fisher's exact
+test p = 0.29), and 18 more seeds tied at 14/18, with failures of the same kinds for both types;
+over all 27, p = 0.53. Earlier Q6 `q8_0` runs of the first nine seeds passed 6/9 to 9/9 across builds. The 38-prompt
+answers were identical on 7 of 38 prompts. Swap held at 0.8–0.9 GB during both runs, from earlier
+in the session, and did not grow.
+
+**Against full precision.** The divergence above measures the types against each other. The
+reference here is an `f32` cache with flash attention off, run with an experimental switch that keeps
+both inputs of every f32 x f32 product in f32 on the tensor units (the normal kernel rounds one input
+to f16 in threadgroup memory). Every run below set that switch, so products outside attention are
+the same in all of them. Mean KLD, with the same top token in brackets:
+
+| Text | Reference again | Previous reference¹ | `f16` | `f16`, Q in f32² | `q8_0` |
+|---|---:|---:|---:|---:|---:|
+| Prose, 8k | 0 | 0.0138 (97.16%) | **0.0133** (97.40%) | 0.0134 (97.22%) | 0.0155 (97.10%) |
+| Code, 8k | 0 | 0.0120 (97.88%) | **0.0115** (97.95%) | 0.0118 (97.82%) | 0.0138 (97.79%) |
+| Both, 32k (`-ub 512`) | 0 | 0.0088 (98.01%) | 0.0085 (98.06%) | **0.0084** (98.00%) | 0.0097 (97.71%) |
+| Prose, 2k | — | 0.0128 (97.24%) | 0.0133 (97.18%) | — | 0.0153 (97.03%) |
+| Code, 2k | — | 0.0072 (98.69%) | **0.0071** (98.68%) | — | 0.0085 (98.47%) |
+
+¹ The same, without the switch: f32 cache, flash attention off, ordinary matrix kernels.
+² A flash-attention kernel variant that kept the query in f32 instead of rounding it to f16.
+
+`f16` is closer to the reference than `q8_0` on every text, by 0.0013–0.0022. Most of the
+divergence, though, is not a loss of precision in any one kernel: flash attention with Q in f32,
+and attention without flash attention, land as far from the reference as `f16` flash attention.
+Any small rounding difference in attention moves Qwen4's output by about 0.007–0.013. It is not
+the indexer's top-2,048 selection either: at 2,048-token chunks, where attention is dense, the
+divergence is the same. The hyper-connection weights showed the same sensitivity in Flash Next,
+which shares the architecture: storing the same values in another format gave KLD 0.0044
+([B2](#q8_0-hyper-connection-weights-b2-hc-type-uncommitted)). Perplexity did not change
+measurably in any run. The two switches were removed after the test; the patch is
+`/Volumes/Data/moeshift-scratch/qwen4-kv/fa-q32-and-mm-exact.patch`. An `f32` cache with flash
+attention on scores exactly as `f16`: the graph casts it to `f16` first (`src/llama-graph.cpp`).
+The earlier reference (that cast, or the previous reference above) put `bf16` at 0.0106–0.0164,
+as far as `q8_0`.
+
+**Default.** `f16` in the app and the profile: it is the most faithful type, at 0.2 GB more at 24k
+and 1.8 GB at 125k. The graded tasks did not show the difference (22/27 against 19/27, p = 0.53).
+Not measured: Q4 and Q8, contexts between 32k and 125k for divergence. Scripts and results:
+`/Volumes/Data/moeshift-scratch/qwen4-kv/` (`short.py`, `run-short.sh`, `long.py`, `kv.sh`, `kv32.sh`,
+`roman.py`, `run-graded.sh`, `run-seeds.sh`, `prec.sh`, `prec2.sh`, `prec2k.sh`, `roman-*/`, `*.out`, `*.json`, logs) and
+`/Volumes/Data/moeshift-scratch/ab-coder-ink/` (`config-q6kv8.json`, `config-q6kvf16.json`, `out-q6kv/`).
+
 ## Qwen4 n-gram table type (uncommitted)
 
 Qwen4's per-layer n-gram embedding (`per_layer_token_embd`, 160,003,584 x 128, shard 2) is stored in
@@ -6334,6 +6454,109 @@ with unsloth's table are set up again. Disk: the stripped Q6 GGUF is 44.1 GB ins
 Not measured: benchmarks, Q8 with the BF16 table. Scripts and results:
 `/Volumes/Data/moeshift-scratch/qwen4/ngram-bf16/` (`get.sh`, `kld.sh`, `ctrl.sh`, `speed.py`,
 `*.out`, logs).
+
+## File cache limit (uncommitted)
+
+Prompt processing reads the experts through the file cache only when they fit in a third of memory
+(12.9 GB here), so a prefill does not push out the experts generation keeps cached. That was fixed in
+the worker. `args.moe-file-cache-limit` (GB) now sets it, unset keeping the third, and every app has a
+File cache limit setting: Automatic (the default; the engine's rule, and the app writes the same
+config as before), Off, 16, 18, 20 or 24 GB. Only a model with experts a little over 12.9 GB can
+gain: Inkling's 9.5 GB fit already, and the other models' 22–43 GB are far over any setting.
+
+**The model measured.** Inkling 2 Mini Unbound v3.1, `nokeepai/Inkling-2-Mini-Unbound-GGUF`
+`Inkling-2-Mini-Unbound-v3.1-Q4_K_M.gguf` (revision `6b0dba3`, SHA-256 checked): Inkling 2 Mini with
+its refusals removed and three rounds of training on its own answers, by a third party. Same
+architecture, tokenizer and chat template (byte-identical to the ISTA file's), so the ISTA DSpark draft
+works unchanged. Prepared with the app's steps on the internal SSD: 16.31 GB of experts and a 1.48 GB
+stripped GGUF (ISTA IQ3_S: 9.52 and 1.90 GB). Q4_K_M needs no NVFP4 scale fix (llama.cpp #32704).
+
+**Against the ISTA file.** The Inkling app's configuration with only the files changed (f16 KV,
+DSpark, effort medium, images off), the 38-prompt set and the three long coding tasks of the
+[Coder comparison](inkling_vs_coder.md), one fresh router per model, seed 1, the GGUFs' default
+sampling (both temperature 1.0, top-k 50), same build:
+
+| | ISTA IQ3_S | Unbound Q4_K_M |
+|---|---:|---:|
+| 38 prompts: graded checks | 23/24 | 24/24 |
+| Tokens, total time | 25,508, 630 s | 15,583, 456 s |
+| Median generation, time to first token | 40.0 tok/s, 0.54 s | 34.8 tok/s, 1.03 s |
+| Draft tokens accepted | 77.1% | 77.5% |
+| Coding tasks: hidden checks, time | 14/14, 423 s | 14/14, 321 s |
+| Coding tasks: generation | 49.5 tok/s | 43.4 tok/s |
+| Peak worker footprint, system-wide rise | 11.9, 12.6 GB | 13.2, 13.7 GB |
+| Internal SSD reads, 38 prompts | 11 GB | 249 GB |
+| Swap | none | none |
+
+- Unbound thinks less (about 60% fewer reasoning characters, answers about 10% shorter), so it
+  finished sooner while generating 13% slower. ISTA's miss is the `nonlocal pos` slip in `py-eval`
+  that UD-Q4_K_XL made before; one sample per prompt does not separate the two.
+- The earlier UD-Q4_K_XL figure of 72 GB is not comparable: its configuration put the experts on
+  the USB drive, which the internal SSD's counter does not see.
+
+**The limit.** Unbound at the default limit (two runs) and at `18`, same prompts, memory sampled
+every 2 s (`vm_stat`):
+
+| Unbound, 38 prompts | Default (2 runs) | `18` |
+|---|---:|---:|
+| Internal SSD reads | 249, 305 GB | 211 GB |
+| Prompt time, summed | 42.0, 44.5 s | 36.4 s |
+| Median time to first token | 1.03, 1.13 s | 0.91 s |
+| Median generation | 34.8, 33.5 tok/s | 34.3 tok/s |
+| Lowest free memory, peak compressor | 0.12 GB, 5.6 GB | 0.11 GB, 3.8 GB |
+| Swap-outs | 0 | 0 |
+
+- Coding tasks: 62 → 42 GB read, prompt time 10.3 → 8.4 s, generation 43.4 → 43.8 tok/s.
+- Output identical in all 41 requests of every run (tool call IDs, which are random, aside).
+- The gain is partial: 16.3 GB of experts beside a 13 GB worker do not all stay cached, so prompts
+  still read 5 GB or so each, and the first token stays later than ISTA's.
+- The worker logs which applies: `experts (15552 MiB) fit in the file cache limit (17166 MiB)` or
+  `exceed the file cache limit (12288 MiB); prefill reads bypass it`.
+- App: the Inkling app's self-test passes with `--file-cache-limit auto` and `18`; Automatic writes
+  the same `config.json` as before (port and host aside).
+- MoEShift Inkling Unbound (port 8085, profile `inkling-2-mini-unbound-v3.1-q4-k-m`, a copy of
+  Inkling's) runs this model with Inkling's draft and vision encoder. Its file cache limit starts at
+  Automatic like the other apps'; 18 GB is the measured better choice. Its self-test passes with image
+  input at both limits.
+
+Not tested: limits other than 18, other apps' models with a raised limit, long conversations, a
+second sample per prompt, and Unbound at its recommended temperature 0.6. Scripts and results:
+`/Volumes/Data/moeshift-scratch/ab-coder-ink/` (`config-unbound*.json`, `config-ink-now2.json`,
+`out-unb*/`), `/Volumes/Data/moeshift-scratch/unbound/` (`summ.py`, `vmwatch.sh`, preparation logs).
+
+## GPU keepalive pauses when idle (uncommitted)
+
+The keepalive ([GPU keepalive](docs/les/gpu-keepalive.md)) kept a small GPU job running back to back
+for as long as a worker existed, so an idle app showed 72–97% GPU utilization in Activity Monitor and
+the GPU never rested; the worker took 99.8% of the Mac's GPU time with no request open. The apps run
+around the clock here and are idle most of the time. The keepalive now pauses after 30 seconds without
+a request or a decoded batch, and the next request resumes it before its first batch.
+`env.LLAMA_GPU_KEEPALIVE_IDLE_S` sets the delay; `0` restores the old behavior.
+
+**Measured.** ISTA Inkling with the app's configuration, one build, two router runs per setting
+alternating (`LLAMA_GPU_KEEPALIVE_IDLE_S` `0` against the default 30), three greedy requests per run
+(about 1,900-token prompts from this file, 256 tokens), each after 45 s idle:
+
+| | Never pauses (`0`) | Pauses after 30 s |
+|---|---:|---:|
+| Worker GPU time, 35–45 s into the idle gap | 100.4% | **0.0%** |
+| Activity Monitor GPU utilization at 45 s | 80–82% | **0%** |
+| Keepalive jobs per run (about 6.5 ms each) | 24,823 and 24,646 | 17,763 and 17,811 |
+| Prompt processing after idle, mean of 6 | 2.82 s | 2.80 s |
+| Generation after idle, mean of 6 | 45.7 tok/s | 45.9 tok/s |
+| Generated text | | Identical, 3/3 prompts in both pairs |
+
+A request that arrives while the keepalive is paused is as fast as one that finds it running: the
+keepalive restarts as the request starts, and the GPU is busy with the prompt from then on. The
+generation speed the keepalive protects (22% in the [recommended configuration](#recommended-configuration-for-this-mac)) is kept,
+since it runs throughout every request. On a timeline sampled every 5 s after a request, the worker's
+GPU time and Activity Monitor's figure fell to 0% between 30 and 35 s and stayed there. One reading
+at 40 s in the A/B showed about 80% while the worker's GPU time for the same window was zero, so
+Activity Monitor's figure seems to lag at times.
+
+Not measured: power. `sudo powermetrics --samplers gpu_power` would show the idle GPU power with and
+without the pause. Only Inkling was measured; the change does not depend on the model. Scripts and
+logs: `/Volumes/Data/scratch/keepalive/`.
 
 ## Not tested
 

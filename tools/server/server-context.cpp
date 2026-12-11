@@ -678,6 +678,9 @@ public:
     server_queue    queue_tasks;
     server_response queue_results;
 
+    // called on the main thread when a request starts and before each batch is decoded
+    std::function<void()> callback_decode;
+
     // note: chat_params must not be refreshed upon existing sleeping state
     server_chat_params chat_params;
 
@@ -1506,6 +1509,11 @@ private:
     }
 
     bool launch_slot_with_task(server_slot & slot, server_task && task) {
+        // a request starts GPU work soon (media, prompt), so report it before decoding
+        if (callback_decode) {
+            callback_decode();
+        }
+
         // process per-request lora adapters
         if (!task.params.lora.empty()) {
             auto task_loras = construct_lora_list(task.params.lora);
@@ -3504,6 +3512,10 @@ private:
                 batch.logits   + i,
             };
 
+            if (callback_decode) {
+                callback_decode();
+            }
+
             const int ret = llama_decode(ctx_tgt, batch_view);
 
             metrics.on_decoded(slots);
@@ -3963,6 +3975,10 @@ struct server_res_generator : server_http_res {
 
 void server_context::on_sleeping_changed(std::function<void(bool)> callback) {
     impl->queue_tasks.on_sleeping_state(std::move(callback));
+}
+
+void server_context::on_decode(std::function<void()> callback) {
+    impl->callback_decode = std::move(callback);
 }
 
 // compute the number of tokens before the last user message in the prompt

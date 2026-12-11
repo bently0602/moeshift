@@ -509,6 +509,7 @@ struct common_params {
     int32_t les_prefill_max_tokens = 3072;
     int32_t les_prefill_bank = 512;
     int32_t les_decode_bank = 0;
+    double  les_file_cache_limit_gb = -1.0; // prefill reads experts through the file cache up to this size; < 0: a third of memory
     // 0 = hparams. Prefill/decode can differ; experts stays at training K.
     int32_t moe_k_prefill = 0;
     int32_t moe_k_decode  = 0;

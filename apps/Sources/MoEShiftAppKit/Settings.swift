@@ -60,6 +60,16 @@ public struct AppSettings: Codable, Equatable {
     var chatToolMode: ChatToolMode = .readOnly
     /// The KV cache type, for a spec with `kvCacheDefault`. nil until the user picks one: the spec's.
     var kvCache: KVCacheType?
+    /// The file cache limit in GB (`moe-file-cache-limit`), one of `fileCacheLimits`: prompts read the
+    /// experts through macOS's file cache when they are at most this size. nil until the user picks
+    /// one: the spec's `fileCacheLimitDefault`.
+    var fileCacheLimit: Int?
+
+    /// The file cache limits offered, in GB. `automaticFileCacheLimit` is the engine's own rule.
+    static let automaticFileCacheLimit = -1
+    static let fileCacheLimits = [automaticFileCacheLimit, 0, 16, 18, 20, 24]
+    /// The engine's automatic limit on this Mac: a third of its memory.
+    static var automaticFileCacheBytes: Int64 { Int64(ProcessInfo.processInfo.physicalMemory / 3) }
 
     /// The built-in tools that change things, added to the profile's read-only ones.
     public static let writeTools = ["exec_shell_command", "write_file", "edit_file", "apply_diff"]
@@ -95,8 +105,8 @@ extension AppSettings {
     private enum LegacyToolKey: String, CodingKey { case chatWriteTools }
 
     /// Settings saved before requireAPIKey existed still load, with the key required; settings saved
-    /// before contextSize, the thinking budgets, webChat, imageInput, chatWriteTools or kvCache existed
-    /// load with the defaults.
+    /// before contextSize, the thinking budgets, webChat, imageInput, chatWriteTools, kvCache or
+    /// fileCacheLimit existed load with the defaults.
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         modelFolder = try c.decode(String.self, forKey: .modelFolder)
@@ -117,6 +127,7 @@ extension AppSettings {
         quantFolders = try c.decodeIfPresent([String: String].self, forKey: .quantFolders)
         draftMode = try c.decodeIfPresent(Qwen4DraftMode.self, forKey: .draftMode) ?? .mtp
         kvCache = try c.decodeIfPresent(KVCacheType.self, forKey: .kvCache)
+        fileCacheLimit = try c.decodeIfPresent(Int.self, forKey: .fileCacheLimit)
         let legacy = try decoder.container(keyedBy: LegacyToolKey.self)
         let writesAllowed = try legacy.decodeIfPresent(Bool.self, forKey: .chatWriteTools) ?? false
         chatToolMode = try c.decodeIfPresent(ChatToolMode.self, forKey: .chatToolMode)
@@ -362,6 +373,14 @@ enum ConfigWriter {
             let type = (settings.kvCache ?? kvDefault).rawValue
             args["cache-type-k"] = type
             args["cache-type-v"] = type
+        }
+        // The engine's own rule (a third of memory) unless the user or the spec picks a limit.
+        let fileCacheLimit = settings.fileCacheLimit ?? spec.fileCacheLimitDefault
+        if fileCacheLimit != AppSettings.automaticFileCacheLimit {
+            guard AppSettings.fileCacheLimits.contains(fileCacheLimit) else {
+                throw AppError("The file cache limit must be one of \(AppSettings.fileCacheLimits.filter { $0 >= 0 }.map(String.init).joined(separator: ", ")) GB, or automatic.")
+            }
+            args["moe-file-cache-limit"] = fileCacheLimit
         }
         for (key, value) in [("reasoning-budget-low", settings.lowBudget), ("reasoning-budget-medium", settings.mediumBudget),
                              ("reasoning-budget-high", settings.highBudget)] {

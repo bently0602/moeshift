@@ -27,16 +27,25 @@
 #endif
 #include <thread>
 
-// Bytes of the expert files in `dir` when they fit in a third of physical memory, else 0. Such
-// experts (Inkling 2 Mini's 8.9 GB on 36 GB) stay in the file cache next to the worker; larger
-// ones (Flash Next, Flash Next Coder, Qwen3.6) would push each other out of it.
-static uint64_t les_experts_fit_file_cache(const std::string & dir) {
+// Total bytes of the expert files in `dir` (0 when it cannot be read), and the most that prefill
+// reads through the file cache: `limit_gb` GB (10^9 bytes), or a third of physical memory when it is negative.
+// Experts within the limit (Inkling 2 Mini's 8.9 GB on 36 GB) stay in the file cache next to the
+// worker; larger ones (Flash Next, Flash Next Coder, Qwen3.6) would push each other out of it.
+struct les_file_cache_fit {
+    uint64_t experts = 0;
+    uint64_t limit = 0;
+    bool fits() const { return experts > 0 && experts <= limit; }
+};
+
+static les_file_cache_fit les_experts_fit_file_cache(const std::string & dir, double limit_gb) {
+    les_file_cache_fit fit;
 #ifdef __APPLE__
     uint64_t memory = 0;
     size_t size = sizeof(memory);
     if (sysctlbyname("hw.memsize", &memory, &size, nullptr, 0) != 0 || memory == 0) {
-        return 0;
+        return fit;
     }
+    fit.limit = limit_gb < 0 ? memory / 3 : uint64_t(limit_gb * 1e9);
     std::error_code error;
     uint64_t total = 0;
     for (std::filesystem::directory_iterator it(dir, error), end; !error && it != end; it.increment(error)) {
@@ -44,11 +53,12 @@ static uint64_t les_experts_fit_file_cache(const std::string & dir) {
             total += it->file_size(error);
         }
     }
-    return !error && total > 0 && total <= memory / 3 ? total : 0;
+    fit.experts = error ? 0 : total;
 #else
     (void) dir;
-    return 0;
+    (void) limit_gb;
 #endif
+    return fit;
 }
 
 // The router owns the worker, including its Metal queues, even after SIGKILL.
@@ -184,12 +194,17 @@ int main(int argc, char ** argv) {
     // restart, for example) those experts would be read from the SSD again in every prefill batch.
     params.n_parallel = 1;
     params.hostname = "127.0.0.1";
-    if (const uint64_t cached = les_experts_fit_file_cache(params.moe_experts)) {
+    const les_file_cache_fit fit = les_experts_fit_file_cache(params.moe_experts, params.les_file_cache_limit_gb);
+    if (fit.fits()) {
         setenv("LLAMA_MOE_F_NOCACHE", "0", 1);
-        std::cerr << "moeshift: experts (" << cached / (1024 * 1024) << " MiB) fit in the file cache; "
-                     "prefill reads go through it\n";
+        std::cerr << "moeshift: experts (" << fit.experts / (1024 * 1024) << " MiB) fit in the file cache limit ("
+                  << fit.limit / (1024 * 1024) << " MiB); prefill reads go through it\n";
     } else {
         setenv("LLAMA_MOE_F_NOCACHE", "auto", 1);
+        if (fit.experts > 0) {
+            std::cerr << "moeshift: experts (" << fit.experts / (1024 * 1024) << " MiB) exceed the file cache limit ("
+                      << fit.limit / (1024 * 1024) << " MiB); prefill reads bypass it\n";
+        }
     }
 
     // A speculative check of n drafted tokens is one decode step of n + 1 rows. Wider steps would
@@ -262,6 +277,9 @@ int main(int argc, char ** argv) {
 
     {
         server_context ctx;
+#ifdef LLAMA_LES_METAL_KEEPALIVE
+        ctx.on_decode([&keepalive] { keepalive.touch(); });
+#endif
         server_routes routes(params, ctx);
         server_http_context http;
         server_tools tools;

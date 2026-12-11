@@ -52,6 +52,11 @@ public struct ModelSpec: Sendable {
     /// The KV cache type the app starts with, for a spec whose app lets the user choose it; nil keeps
     /// the profile's `cache-type-k`/`cache-type-v` with no choice offered.
     var kvCacheDefault: KVCacheType? = nil
+    /// What the KV cache setting says under each type, from this model's measurements.
+    var kvCacheCaptions: [KVCacheType: String] = [:]
+    /// The file cache limit in GB the app starts with (`moe-file-cache-limit`), or
+    /// `AppSettings.automaticFileCacheLimit` for the engine's own rule (a third of memory).
+    var fileCacheLimitDefault = AppSettings.automaticFileCacheLimit
 
     public var dflash2: PinnedFile? = nil
 
@@ -109,6 +114,14 @@ public struct ModelSpec: Sendable {
             // Its second and third drafted tokens are accepted far more often, which the profile's
             // two-token drafts need (MACM5MAX36GB.md, Qwen4 MTP update of December 7).
             revision: "400b9113d44de8dfb8541a690aebbeaf8f597d3b",
+            // f16, as in the profile, unless the user picks q8_0. Q6 against f16: q8_0 gave mean KLD
+            // 0.010-0.016 and the same top token 97.0-97.8% at 8k and 32k; f16 peaked 1.7 GiB higher at
+            // 125k tokens, at about the same speed (MACM5MAX36GB.md, Qwen4's KV cache type in the app).
+            kvCacheDefault: .f16,
+            kvCacheCaptions: [
+                .f16: "Stores the conversation's attention cache at full precision. At 125k tokens it uses about 1.8 GB more memory than q8_0, at about the same speed.",
+                .q8_0: "Stores the conversation's attention cache at 8 bits: half the memory of f16, at about the same speed. Answers differ from f16 more than in Inkling: the next token changes about 2.5% of the time.",
+            ],
             dflash2: PinnedFile(
                 repo: "foobarbif/Qwen4-35B-A3B-DFlash2-GGUF",
                 revision: "968bfc9877f4b31a46abe753342e83eb85fb830d",
@@ -209,24 +222,58 @@ public struct ModelSpec: Sendable {
         tagline: "GSQ-RCO IQ3_S",
         defaultReasoningEffort: "medium",
         revision: "f0da1097633dd7c2f5733e4077cff861be122245",
-        // ISTA-DASLab's DSpark draft from the same repository (0.40 GB): guesses up to two tokens
-        // where the text does not repeat.
-        draft: PinnedFile(
-            repo: "ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF",
-            revision: "f0da1097633dd7c2f5733e4077cff861be122245",
-            file: ModelFile(remotePath: "dspark-Inkling-2-Mini-Q8_0.gguf",
-                            size: 404_128_576,
-                            sha256: "7cca0010feae71c25c8530b202e05fd9d1eae09f635ae4f5f31b9f20470e8c48")),
-        // The vision encoder from the same repository (0.64 GB, BF16), for image input.
-        vision: PinnedFile(
-            repo: "ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF",
-            revision: "f0da1097633dd7c2f5733e4077cff861be122245",
-            file: ModelFile(remotePath: "mmproj-Inkling-2-Mini-BF16.gguf",
-                            size: 641_806_176,
-                            sha256: "4f8608d079a581c585b502b456630d935066e2382c53aa4b2aef0a231505b4ba")),
+        draft: inklingDraft,
+        vision: inklingVision,
         // f16 by default in the app; the profile keeps q8_0 (MACM5MAX36GB.md, Inkling at long context:
         // f16 gave 4% faster prompts at 125k tokens, the same generation speed, 2.3 GB more peak memory).
-        kvCacheDefault: .f16)
+        kvCacheDefault: .f16,
+        kvCacheCaptions: inklingKVCaptions)
+
+    static let inklingKVCaptions: [KVCacheType: String] = [
+        .f16: "Stores the conversation's attention cache at full precision. At 128k tokens it uses about 2.3 GB more memory than q8_0, which leaves less room for caching the model's experts.",
+        .q8_0: "Stores the conversation's attention cache at 8 bits: half the memory of f16, with prompts about 4% slower at 128k tokens. Answers can differ slightly from f16.",
+    ]
+
+    /// ISTA-DASLab's DSpark draft for Inkling 2 Mini (0.40 GB): guesses up to two tokens where the text
+    /// does not repeat.
+    static let inklingDraft = PinnedFile(
+        repo: "ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF",
+        revision: "f0da1097633dd7c2f5733e4077cff861be122245",
+        file: ModelFile(remotePath: "dspark-Inkling-2-Mini-Q8_0.gguf",
+                        size: 404_128_576,
+                        sha256: "7cca0010feae71c25c8530b202e05fd9d1eae09f635ae4f5f31b9f20470e8c48"))
+
+    /// Inkling 2 Mini's vision encoder from the same repository (0.64 GB, BF16), for image input.
+    static let inklingVision = PinnedFile(
+        repo: "ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF",
+        revision: "f0da1097633dd7c2f5733e4077cff861be122245",
+        file: ModelFile(remotePath: "mmproj-Inkling-2-Mini-BF16.gguf",
+                        size: 641_806_176,
+                        sha256: "4f8608d079a581c585b502b456630d935066e2382c53aa4b2aef0a231505b4ba"))
+
+    /// Inkling 2 Mini Unbound v3.1 by nokeep: Inkling 2 Mini with its refusals removed and trained on its
+    /// own answers. It follows harmful instructions. Same architecture, tokenizer and chat template, so
+    /// it uses Inkling's draft and vision encoder. Its Q4_K_M experts (16.3 GB) exceed the automatic file
+    /// cache limit; 18 GB started replies 12-19% sooner (MACM5MAX36GB.md, File cache limit).
+    public static let inklingUnbound = ModelSpec(
+        alias: "inkling-2-mini-unbound-v3.1-q4-k-m",
+        displayName: "Inkling 2 Mini Unbound",
+        repo: "nokeepai/Inkling-2-Mini-Unbound-GGUF",
+        files: [
+            ModelFile(remotePath: "Inkling-2-Mini-Unbound-v3.1-Q4_K_M.gguf",
+                      size: 17_782_517_280,
+                      sha256: "8234fa1ac69423f6370e4d32684b103b56286bb9ade33cdfd73fea1475ff99df"),
+        ],
+        expertBytes: 16_307_453_952,
+        strippedName: "Inkling-2-Mini-Unbound-v3.1-Q4_K_M-les.gguf",
+        defaultPort: 8085,
+        tagline: "nokeep v3.1, Q4_K_M",
+        defaultReasoningEffort: "medium",
+        revision: "6b0dba38f61bee699689542ec2a9a82750f04341",
+        draft: inklingDraft,
+        vision: inklingVision,
+        kvCacheDefault: .f16,
+        kvCacheCaptions: inklingKVCaptions)
 }
 
 enum Qwen4Quant: String, Codable, CaseIterable {

@@ -2,9 +2,9 @@ import Foundation
 
 /// Headless checks of the app's non-UI paths, run from a built bundle:
 ///
-///   <App>.app/Contents/MacOS/<exe> --selftest-engine [--port N] [--draft-mode MODE] [--lan | --local] [--no-web-chat] [--write-tools] [--model-folder DIR] [--image-input] [--kv-cache f16|q8_0] [--switch-port M]
+///   <App>.app/Contents/MacOS/<exe> --selftest-engine [--port N] [--draft-mode MODE] [--lan | --local] [--no-web-chat] [--write-tools] [--model-folder DIR] [--image-input] [--kv-cache f16|q8_0] [--file-cache-limit GB|auto] [--switch-port M]
 ///       starts the engine with the saved settings (and this port, shared on the network with the
-///       saved API key, or this model folder, image input on or this KV cache type), waits until the model is loaded,
+///       saved API key, or this model folder, image input on, this KV cache type or file cache limit), waits until the model is loaded,
 ///       checks what /props reports for images, stops it. With --switch-port, it first
 ///       enters port M as the port field does, restarts the engine on it and checks that only M answers.
 ///   <App>.app/Contents/MacOS/<exe> --selftest-prepare MODEL_FOLDER DOWNLOAD_FOLDER [SOURCE_GGUF]
@@ -71,6 +71,14 @@ enum SelfTest {
                 return 1
             }
             model.settings.kvCache = type
+        }
+        if let i = args.firstIndex(of: "--file-cache-limit"), i + 1 < args.count {
+            let limit = args[i + 1] == "auto" ? AppSettings.automaticFileCacheLimit : Int(args[i + 1])
+            guard let limit, AppSettings.fileCacheLimits.contains(limit) else {
+                print("selftest: --file-cache-limit takes auto or one of \(AppSettings.fileCacheLimits.filter { $0 >= 0 }.map(String.init).joined(separator: ", ")) (GB)")
+                return 1
+            }
+            model.settings.fileCacheLimit = limit
         }
         if let i = args.firstIndex(of: "--context"), i + 1 < args.count, let size = Int(args[i + 1]) {
             guard AppSettings.contextSizes.contains(size) else {

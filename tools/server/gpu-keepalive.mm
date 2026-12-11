@@ -1,12 +1,20 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include "gpu-keepalive.h"
+#include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <future>
 #include <string>
 
-static int run_keepalive(std::atomic<bool>& stopped, std::promise<bool>& started) {
+static int64_t now_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+static int run_keepalive(std::atomic<bool>& stopped, std::promise<bool>& started, const std::function<bool()>& wait_for_work) {
     const unsigned iterations = 500000;
     const unsigned groups = 1;
     @autoreleasepool {
@@ -29,8 +37,10 @@ static int run_keepalive(std::atomic<bool>& stopped, std::promise<bool>& started
         if (!queue || !output) return 7;
         fprintf(stderr,"moeshift: keepalive: ready iterations=%u groups=%u\n", iterations,groups);
         started.set_value(true);
-        uint64_t completed=0; double gpu_ms=0;
+        uint64_t completed=0, pauses=0; double gpu_ms=0;
         while (!stopped.load(std::memory_order_relaxed)) {
+            if (wait_for_work()) ++pauses;
+            if (stopped.load(std::memory_order_relaxed)) break;
             @autoreleasepool {
                 id<MTLCommandBuffer> cb = [queue commandBuffer];
                 id<MTLComputeCommandEncoder> encoder = [cb computeCommandEncoder];
@@ -45,7 +55,7 @@ static int run_keepalive(std::atomic<bool>& stopped, std::promise<bool>& started
                 gpu_ms += (cb.GPUEndTime-cb.GPUStartTime)*1000; ++completed;
             }
         }
-        fprintf(stderr,"moeshift: keepalive: completed=%llu gpu_ms=%.6f mean_ms=%.6f\n",completed,gpu_ms,completed ? gpu_ms/completed : 0.0);
+        fprintf(stderr,"moeshift: keepalive: completed=%llu gpu_ms=%.6f mean_ms=%.6f pauses=%llu\n",completed,gpu_ms,completed ? gpu_ms/completed : 0.0,pauses);
     }
     return 0;
 }
@@ -53,17 +63,45 @@ static int run_keepalive(std::atomic<bool>& stopped, std::promise<bool>& started
 gpu_keepalive::gpu_keepalive() {
     const char * enabled = std::getenv("LLAMA_GPU_KEEPALIVE");
     if (enabled && std::string(enabled) == "0") { ready = true; return; }
+    // Without GPU work the keepalive only holds the GPU awake, so it pauses after this many
+    // seconds (default 30; 0 keeps it running for the worker's lifetime).
+    const char * idle = std::getenv("LLAMA_GPU_KEEPALIVE_IDLE_S");
+    idle_ms = 1000 * (idle ? std::max(0, std::atoi(idle)) : 30);
+    last_work_ms.store(now_ms());
     std::promise<bool> started;
     auto status = started.get_future();
     worker = std::thread([this, started = std::move(started)]() mutable {
-        const int rc = run_keepalive(stopped, started);
+        const int rc = run_keepalive(stopped, started, [this] { return wait_for_work(); });
         if (rc) fprintf(stderr, "moeshift: keepalive: worker failed (%d)\n", rc);
         try { started.set_value(false); } catch (const std::future_error&) {}
     });
     ready = status.get();
 }
 
+// Blocks while there has been no GPU work for idle_ms. Returns whether it paused.
+bool gpu_keepalive::wait_for_work() {
+    const auto idle = [this] { return now_ms() - last_work_ms.load() >= idle_ms; };
+    if (idle_ms == 0 || !idle()) return false;
+    std::unique_lock<std::mutex> lock(mutex);
+    paused.store(true);
+    wake.wait(lock, [&] { return stopped.load() || !idle(); });
+    paused.store(false);
+    return true;
+}
+
+void gpu_keepalive::touch() {
+    last_work_ms.store(now_ms());
+    if (paused.load()) {
+        std::lock_guard<std::mutex> lock(mutex);
+        wake.notify_one();
+    }
+}
+
 gpu_keepalive::~gpu_keepalive() {
-    stopped.store(true, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        stopped.store(true);
+    }
+    wake.notify_one();
     if (worker.joinable()) worker.join();
 }

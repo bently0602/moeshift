@@ -245,7 +245,7 @@ void validate_config(const json & config, const std::filesystem::path & base, st
     const auto & models = config.at("models");
     require(models.is_object() && !models.empty(), "models must be a nonempty object");
     const std::set<std::string> allowed_env{
-        "GGML_METAL_FA_GROUP_HEADS", "GGML_METAL_MV_EXACT_ROWS", "GGML_METAL_N_CB", "LLAMA_DFLASH_SHARE_EMBD", "LLAMA_GPU_KEEPALIVE", "LLAMA_MOE_DECODE_ROWS", "LLAMA_MOE_DECODE_WINDOW", "LLAMA_MOE_LATE_MIX",
+        "GGML_METAL_FA_GROUP_HEADS", "GGML_METAL_MV_EXACT_ROWS", "GGML_METAL_N_CB", "LLAMA_DFLASH_SHARE_EMBD", "LLAMA_GPU_KEEPALIVE", "LLAMA_GPU_KEEPALIVE_IDLE_S", "LLAMA_MOE_DECODE_ROWS", "LLAMA_MOE_DECODE_WINDOW", "LLAMA_MOE_LATE_MIX",
         "LLAMA_MOE_LATE_PREFETCH", "LLAMA_MOE_LATE_READ", "LLAMA_MOE_LOOKAHEAD_PREFETCH",
         "LLAMA_MOE_PREFETCH_READ", "LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH",
         "LLAMA_MOE_PREFILL_PIPELINE", "LLAMA_MOE_PROTECTED_SLOTS", "LLAMA_MOE_QUIET", "LLAMA_SPEC_ADAPT_MIN"};

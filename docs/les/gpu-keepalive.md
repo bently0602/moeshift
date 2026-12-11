@@ -17,14 +17,27 @@ The model profile enables keepalive by default:
 ```
 
 Set this entry to `0` to disable it. Edit the JSON configuration; shell exports
-are not inherited by the inference worker. Keepalive increases idle GPU activity
-and power consumption while the model worker exists.
+are not inherited by the inference worker.
+
+Keepalive only helps while the model computes. It pauses after 30 seconds
+without a request or a decoded batch, so an idle worker lets the GPU rest, and
+resumes as soon as the next request starts. `LLAMA_GPU_KEEPALIVE_IDLE_S` sets
+the delay in seconds; `0` keeps the GPU active for the worker's lifetime, as
+before, which shows as close to 100% GPU utilization in Activity Monitor even
+while idle.
 
 ## Implementation and lifetime
 
 `tools/server/gpu-keepalive.mm` runs a small compute kernel on a separate Metal
 queue and a 512-byte buffer. It does not access model tensors. Each command uses
 one 32-thread threadgroup and 500,000 FMA iterations; the CPU waits for completion.
+Commands run back to back, about 148 per second on the M5 Max, so the GPU always
+has work while keepalive runs.
+
+The server reports activity when it starts a request and before each batch it
+decodes (`server_context::on_decode`). The keepalive thread waits on a condition
+variable while paused, and a report wakes it. The exit log line counts the
+pauses.
 
 Keepalive starts before model loading. Initialization failure prevents worker
 startup; subsequent Metal errors are logged and end the keepalive thread.
