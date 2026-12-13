@@ -14,5 +14,6 @@ let package = Package(
         .executableTarget(name: "Qwen4App", dependencies: ["MoEShiftAppKit"]),
         .executableTarget(name: "InklingApp", dependencies: ["MoEShiftAppKit"]),
         .executableTarget(name: "InklingUnboundApp", dependencies: ["MoEShiftAppKit"]),
+        .executableTarget(name: "Qwen4UnboundApp", dependencies: ["MoEShiftAppKit"]),
     ]
 )

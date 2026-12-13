@@ -1,6 +1,6 @@
 # MoEShift apps
 
-Six small Mac apps, one per model. Each downloads and prepares its model, then starts and stops
+Seven small Mac apps, one per model. Each downloads and prepares its model, then starts and stops
 the engine with the settings measured on a Mac Studio with M5 Max and 36 GB
 ([measurements](../MACM5MAX36GB.md)):
 
@@ -12,6 +12,7 @@ the engine with the settings measured on a Mac Studio with M5 Max and 36 GB
 | MoEShift Inkling | Inkling 2 Mini, ISTA-DASLab GSQ-RCO IQ3_S, with a DSpark draft model | 11.8 GB | 11.8 GB | 8083 |
 | MoEShift Qwen4 | Qwen4-35B-A3B, unsloth UD-Q6_K_XL by default, with ISTA-DASLab's BF16 n-gram table | 71.4 GB | 71.4 GB | 8084 |
 | MoEShift Inkling Unbound | Inkling 2 Mini Unbound v3.1 (nokeep), Q4_K_M, with Inkling's DSpark draft model | 18.2 GB | 18.2 GB | 8085 |
+| MoEShift Qwen4 Unbound | Qwen4-35B-A3B Unbound 1.4 (nokeep), Q6_K, with ISTA-DASLab's BF16 n-gram table | 72.5 GB | 72.5 GB | 8086 |
 
 Qwen4 starts with **Q6** selected. Choose Q4, Q6, or Q8 under **Quantization** while the
 engine is stopped or during setup. The app remembers the choice, finds existing prepared files
@@ -92,6 +93,8 @@ scores, and 19 of 27 sampled Roman-numeral answers passing against 22 of 27 (not
 [measurements](../MACM5MAX36GB.md#qwen4s-kv-cache-type-in-the-app-uncommitted).
 
 MoEShift Inkling Unbound runs a third party's version of Inkling 2 Mini with its refusals removed and three rounds of training on its own answers (`nokeepai/Inkling-2-Mini-Unbound-GGUF`, v3.1, pinned revision). **It follows harmful instructions**, and its makers advise against giving it to others without your own safeguards. It has Inkling's architecture, tokenizer and chat template, so it uses Inkling's settings, DSpark draft model and vision encoder. Against the Inkling app on the same prompts it passed the same graded checks, thought about 60% less and finished sooner, but generated 13% slower and started replies about twice as late: its experts (16.3 GB) are larger than the automatic file cache limit (see below). It uses 1.3 GB more memory at peak. See [measurements](../MACM5MAX36GB.md#file-cache-limit-uncommitted).
+
+MoEShift Qwen4 Unbound runs nokeep's version of Qwen4-35B-A3B with its refusals removed, its output layer repaired against replies in the wrong language, and preference training on coding, tool use and chat (`nokeepai/Qwen4-35B-A3B-Unbound-GGUF`, v1.4 Q6_K, pinned revision). **It follows harmful instructions**, and its makers advise keeping your own approval checks on any tool that changes things. It has Qwen4's architecture, tokenizer and MTP head and stock Qwen4's n-gram table, so it uses the Qwen4 profile with built-in MTP drafting, the same BF16 table from ISTA-DASLab, and the same KV cache setting, but offers no quantization or drafting choice. Against the Qwen4 app's Q6 it passed 26 of 27 sampled Roman-numeral answers against 19 and all nine 38-prompt code tasks against eight, with 24–39% fewer tokens, so answers finished about 25% sooner; generation speed and memory were the same. Its refusals and languages were not tested. See [measurements](../MACM5MAX36GB.md#qwen4-unbound-14-q6_k-against-ud-q6_k_xl-uncommitted).
 
 Every app has a **File cache limit** setting: **Automatic** (the default, a third of memory: 12.9 GB on a 36 GB Mac), **Off**, or 16, 18, 20 or 24 GB. When the model's experts are no larger than the limit, prompt processing reads them through macOS's file cache, so they stay in memory between prompts and replies start sooner; larger experts are read from the SSD on every prompt and only generation keeps them cached. The caption under the setting says which applies to the installed model. With Automatic the engine starts exactly as before: Inkling's 9.5 GB of experts fit, and the other models' 22–43 GB are far larger than any setting. A model whose experts are a little over 12.9 GB can gain from a higher limit: Inkling 2 Mini Unbound Q4_K_M (16.3 GB) started replies 12–19% sooner at 18 GB, with the same answers and no more memory pressure. A limit above the memory left free by the engine and other apps makes prompts push out the experts generation needs. Change it while the engine is stopped. See [measurements](../MACM5MAX36GB.md#file-cache-limit-uncommitted).
 

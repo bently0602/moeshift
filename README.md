@@ -27,8 +27,9 @@ Tested models and quantizations are listed below.
 | Qwen3.6-35B-A3B | `qwen35moe` | UD Q6_K XL (Q6_K/Q8_0 experts) |
 | Qwen4-35B-A3B | `qwen4exp` | UD Q6_K XL (app default), UD Q4_K XL and UD Q8_K XL ([measurements](MACM5MAX36GB.md#qwen4-35b-a3b-uncommitted)) |
 | Inkling 2 Mini (26B) | `inkling2_loop` | ISTA-DASLab GSQ-RCO IQ3_S ([measurements](MACM5MAX36GB.md#inkling-2-mini-backport-uncommitted)) |
+| Qwen4-35B-A3B Unbound 1.4 (nokeep fine-tune) | `qwen4exp` | Q6_K ([measurements](MACM5MAX36GB.md#qwen4-unbound-14-q6_k-against-ud-q6_k_xl-uncommitted)) |
 
-All four use the shared SSD expert runtime on Apple Silicon and have a profile in the
+All five use the shared SSD expert runtime on Apple Silicon and have a profile in the
 [standard configuration](configs/moeshift.json); each has a [Mac app](apps/README.md). See
 [supported architectures](docs/architecture.md#supported-llm-architectures).
 

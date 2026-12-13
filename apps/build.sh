@@ -1,18 +1,19 @@
 #!/bin/sh
-# Build the engine and the six MoEShift apps into build/apps/ (at the repository root):
+# Build the engine and the seven MoEShift apps into build/apps/ (at the repository root):
 #   MoEShift Flash Next.app         Qwen 3.8 Flash Next, port 8080
 #   MoEShift A3B.app                Qwen3.6 35B A3B, port 8081
 #   MoEShift Flash Next Coder.app   Qwen 3.8 Flash Next Coder, port 8082
 #   MoEShift Inkling.app            Inkling 2 Mini, port 8083
 #   MoEShift Qwen4.app              Qwen4 35B A3B, port 8084
 #   MoEShift Inkling Unbound.app    Inkling 2 Mini Unbound (nokeep), port 8085
+#   MoEShift Qwen4 Unbound.app      Qwen4 35B A3B Unbound (nokeep), port 8086
 # Each bundle holds the moeshift binary and a copy of configs/moeshift.json, the tuned profiles.
 # Needs only the Apple Command Line Tools and CMake (no Xcode). The apps are signed for this Mac
 # only (ad hoc); copy them to /Applications if you like, or pass --install.
 #
 # Usage: apps/build.sh [--skip-engine] [--install]
 #   --skip-engine  reuse build/bin/moeshift instead of running scripts/build-moeshift.sh
-#   --install      also replace the six apps in /Applications with the new builds; stops before
+#   --install      also replace the seven apps in /Applications with the new builds; stops before
 #                  copying anything if one of them (or its engine) is running there
 set -eu
 
@@ -34,7 +35,8 @@ MoEShift A3B
 MoEShift Flash Next Coder
 MoEShift Inkling
 MoEShift Qwen4
-MoEShift Inkling Unbound"
+MoEShift Inkling Unbound
+MoEShift Qwen4 Unbound"
 
 if [ "$skip_engine" = 0 ]; then
   scripts/build-moeshift.sh
@@ -84,9 +86,10 @@ make_app FlashNextCoderApp "MoEShift Flash Next Coder" local.moeshift.flashnextc
 make_app InklingApp "MoEShift Inkling" local.moeshift.inkling
 make_app Qwen4App "MoEShift Qwen4" local.moeshift.qwen4
 make_app InklingUnboundApp "MoEShift Inkling Unbound" local.moeshift.inklingunbound
+make_app Qwen4UnboundApp "MoEShift Qwen4 Unbound" local.moeshift.qwen4unbound
 
 if [ "$install" = 1 ]; then
-  # Replacing a bundle under a running app or engine would break it, so check all six first.
+  # Replacing a bundle under a running app or engine would break it, so check all seven first.
   IFS='
 '
   running=0

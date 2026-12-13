@@ -118,10 +118,7 @@ public struct ModelSpec: Sendable {
             // 0.010-0.016 and the same top token 97.0-97.8% at 8k and 32k; f16 peaked 1.7 GiB higher at
             // 125k tokens, at about the same speed (MACM5MAX36GB.md, Qwen4's KV cache type in the app).
             kvCacheDefault: .f16,
-            kvCacheCaptions: [
-                .f16: "Stores the conversation's attention cache at full precision. At 125k tokens it uses about 1.8 GB more memory than q8_0, at about the same speed.",
-                .q8_0: "Stores the conversation's attention cache at 8 bits: half the memory of f16, at about the same speed. Answers differ from f16 more than in Inkling: the next token changes about 2.5% of the time.",
-            ],
+            kvCacheCaptions: qwen4KVCaptions,
             dflash2: PinnedFile(
                 repo: "foobarbif/Qwen4-35B-A3B-DFlash2-GGUF",
                 revision: "968bfc9877f4b31a46abe753342e83eb85fb830d",
@@ -130,6 +127,11 @@ public struct ModelSpec: Sendable {
                                 sha256: "1e439e77bc50babc765e0797434f5b30856005e05d64ad2ce21759bc5409704a")),
             quant: quant)
     }
+
+    static let qwen4KVCaptions: [KVCacheType: String] = [
+        .f16: "Stores the conversation's attention cache at full precision. At 125k tokens it uses about 1.8 GB more memory than q8_0, at about the same speed.",
+        .q8_0: "Stores the conversation's attention cache at 8 bits: half the memory of f16, at about the same speed. Answers differ from f16 more than in Inkling: the next token changes about 2.5% of the time.",
+    ]
 
     public var downloadBytes: Int64 { files.reduce(0) { $0 + $1.size } }
     /// Approximate size of the stripped GGUF: everything but the experts.
@@ -274,6 +276,44 @@ public struct ModelSpec: Sendable {
         vision: inklingVision,
         kvCacheDefault: .f16,
         kvCacheCaptions: inklingKVCaptions)
+}
+
+extension ModelSpec {
+    /// Qwen4 Unbound 1.4 by nokeep: Qwen4-35B-A3B with its refusals removed, an output layer repaired
+    /// against replies in the wrong language, and preference training on coding, tool use and chat. It
+    /// follows harmful instructions. It keeps Qwen4's architecture, tokenizer and December 7 MTP head,
+    /// so it runs the Qwen4 profile with built-in MTP drafting. Its n-gram tables are byte-identical to
+    /// stock, so shard 2 is ISTA-DASLab's BF16 table, as in the Qwen4 app. Against the Qwen4 app's Q6 it
+    /// passed 26 of 27 sampled Roman-numeral answers against 19, all nine 38-prompt code tasks against
+    /// eight, with 24% fewer tokens, at the same generation speed and memory (MACM5MAX36GB.md, Qwen4
+    /// Unbound 1.4 Q6_K against UD-Q6_K_XL).
+    public static let qwen4Unbound: ModelSpec = {
+        let stem = "Qwen4-35B-A3B-Unbound-Q6_K"
+        return ModelSpec(
+            alias: "qwen4-35b-a3b-unbound-v1.4-q6-k",
+            displayName: "Qwen4-35B-A3B Unbound",
+            repo: "nokeepai/Qwen4-35B-A3B-Unbound-GGUF",
+            files: [
+                ModelFile(remotePath: "Q6_K/\(stem)-00001-of-00002.gguf",
+                          size: 31_578_726_528,
+                          sha256: "629ebca64b66668a2a2da9b904d03a8808a33ec51a1365752ce79c00dc9dc2ad"),
+                ModelFile(remotePath: "ngram/Qwen4-35B-A3B-ngram-BF16.gguf",
+                          size: 40_960_917_696,
+                          sha256: "7acac59cc1bc60d702b85cb99bee81f9912a011b91e6051f836af5d45f70ad49",
+                          localName: "\(stem)-00002-of-00002.gguf",
+                          repo: "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+                          revision: "5ad37d0645bfce69cab202c1077fad1243e25bed"),
+            ],
+            expertBytes: 28_437_381_120,
+            strippedName: "\(stem)-ngram-bf16-les.gguf",
+            defaultPort: 8086,
+            tagline: "nokeep v1.4, Q6_K, BF16 n-gram table",
+            defaultReasoningEffort: "high",
+            // v1.4 (the repository's main branch and its v1.4 tag).
+            revision: "5602bf05badf05ff423cefbda65ce652deeab713",
+            kvCacheDefault: .f16,
+            kvCacheCaptions: qwen4KVCaptions)
+    }()
 }
 
 enum Qwen4Quant: String, Codable, CaseIterable {

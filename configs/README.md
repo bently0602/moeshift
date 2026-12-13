@@ -1,6 +1,6 @@
 # MoEShift configuration
 
-The [standard template](moeshift.json) includes the five tested model profiles:
+The [standard template](moeshift.json) includes the seven tested model profiles:
 
 | Model ID and alias | Prefill slots | Protected slots per layer or visit |
 |---|---:|---:|
@@ -9,6 +9,8 @@ The [standard template](moeshift.json) includes the five tested model profiles:
 | `qwen4-35b-a3b-ud-q4-k-xl` | 512 | 0 |
 | `qwen-3.6-35b-a3b-q6-xl` | 256 | 0 |
 | `inkling-2-mini-rco-gsq-iq3-s` | 128 | 9 |
+| `inkling-2-mini-unbound-v3.1-q4-k-m` | 128 | 9 |
+| `qwen4-35b-a3b-unbound-v1.4-q6-k` | 512 | 0 |
 
 The Inkling 2 Mini profile keeps the settings upstream tuned for it (3,072-token prefill batches,
 prefetch depth 3), with 9 protected slots instead of 6 (so the narrowest window holds a 3-row
@@ -38,6 +40,11 @@ profile drafts with the model's built-in prediction head (see `args.spec-type` b
 links pin Unsloth's revision of December 7, 2026, which carries Qwen's updated prediction head; files
 downloaded before then can be patched in place with Unsloth's `MTP/graft_mtp.py`.
 
+The Qwen4 Unbound profile (`qwen4-35b-a3b-unbound-v1.4-q6-k`) is the Qwen4 profile under its own
+alias, for nokeep's fine-tune (v1.4, Q6_K), which keeps Qwen4's architecture, MTP head and n-gram
+table; the Qwen4 Unbound app pairs it with the same BF16 table from ISTA-DASLab
+([measurements](../MACM5MAX36GB.md#qwen4-unbound-14-q6_k-against-ud-q6_k_xl-uncommitted)).
+
 ## Manual setup
 
 1. Download the GGUF for your model, keeping all shards together. If you
@@ -50,6 +57,7 @@ downloaded before then can be patched in place with Unsloth's `MTP/graft_mtp.py`
    | unsloth/Qwen4-35B-A3B-GGUF · UD-Q4_K_XL | [Shard 1](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/400b9113d44de8dfb8541a690aebbeaf8f597d3b/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf?download=true) and, as shard 2, ISTA-DASLab's [BF16 n-gram table](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/5ad37d0645bfce69cab202c1077fad1243e25bed/ngram/Qwen4-35B-A3B-ngram-BF16.gguf?download=true), saved under the shard 2 name |
    | unsloth/Qwen4-35B-A3B-GGUF · UD-Q6_K_XL (the Qwen4 app's default) | [Shard 1](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/400b9113d44de8dfb8541a690aebbeaf8f597d3b/UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf?download=true) and, as shard 2, ISTA-DASLab's [BF16 n-gram table](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/5ad37d0645bfce69cab202c1077fad1243e25bed/ngram/Qwen4-35B-A3B-ngram-BF16.gguf?download=true), saved under the shard 2 name |
    | unsloth/Qwen3.6-35B-A3B-GGUF · UD-Q6_K_XL | [Single GGUF](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF/resolve/main/Qwen3.6-35B-A3B-UD-Q6_K_XL.gguf?download=true) |
+   | nokeepai/Qwen4-35B-A3B-Unbound-GGUF · Q6_K (v1.4) | [Shard 1](https://huggingface.co/nokeepai/Qwen4-35B-A3B-Unbound-GGUF/resolve/5602bf05badf05ff423cefbda65ce652deeab713/Q6_K/Qwen4-35B-A3B-Unbound-Q6_K-00001-of-00002.gguf?download=true) and, as shard 2, ISTA-DASLab's [BF16 n-gram table](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/5ad37d0645bfce69cab202c1077fad1243e25bed/ngram/Qwen4-35B-A3B-ngram-BF16.gguf?download=true), saved as `Qwen4-35B-A3B-Unbound-Q6_K-00002-of-00002.gguf` |
    | ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF · IQ3_S | [Single GGUF](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF/resolve/f0da1097633dd7c2f5733e4077cff861be122245/Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf?download=true) (the revision the wizard pins) |
 
 2. Prepare and verify the experts. For a Homebrew install, the example below
