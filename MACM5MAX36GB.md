@@ -6558,6 +6558,193 @@ Not measured: power. `sudo powermetrics --samplers gpu_power` would show the idl
 without the pause. Only Inkling was measured; the change does not depend on the model. Scripts and
 logs: `/Volumes/Data/scratch/keepalive/`.
 
+## Qwen4 QUASAR-QAT IQ3_S against ISTA IQ3_S (uncommitted)
+
+Measured 2026-12-11. `QUASAR-QAT/Qwen4-35B-A3B-GGUF` (revision `a0ab2065`, published that day) offers
+IQ1_S to Q8_0 built from standard ggml types, with the December 7 MTP head, and reports lower KL
+divergence than ISTA-DASLab and Unsloth at each size (its reference: BF16, RTX 6000 Ada). Its model
+card calls the files quantization-aware trained; the GGUF metadata shows ordinary `llama-quantize` with
+an imatrix (200 chunks). The test compared its IQ3_S (16.59 GB shard 1, SHA-256 `15b4b7b3…`) with
+ISTA's IQ3_S (December 7 revision, `4177fa74…`). No weight file matches any file of ISTA or Unsloth.
+Architecture, tokenizer, chat template (byte-identical to ISTA's) and the 1,048,576-token trained
+context match the files the app uses.
+
+| Experts per layer and projection | QUASAR IQ3_S | ISTA IQ3_S |
+|---|---:|---:|
+| IQ3_S / IQ3_XXS | 43 / 18 | 91 / 16 |
+| Q3_K | 54 | 0 |
+| IQ4_XS, Q4_K | 8 | 3 |
+| IQ2_*, IQ1_M | 0 | 13 |
+| Token embedding | IQ4_NL | BF16 |
+
+Both used ISTA's BF16 n-gram table as shard 2 (the app's table), were prepared on the internal SSD
+(13 GB of experts plus a 41 GB stripped GGUF each) and ran with the current build and the Qwen4 app
+profile (f16 KV, native MTP with two proposals, exact rows).
+
+| | ISTA IQ3_S | QUASAR IQ3_S | UD-Q6_K_XL (app default) |
+|---|---:|---:|---:|
+| Prose against Q6: mean KLD, same top token | 0.183, 89.6% | 0.173, 89.6% | — |
+| Code against Q6: mean KLD, same top token | 0.1149, 93.9% | 0.1146, 94.1% | — |
+| Prose / code perplexity | 2.620 / 1.471 | **2.509 / 1.443** | 2.534 / 1.419 |
+| Eight short prompts, undrafted tok/s¹ | 42.9 / 39.1 | 41.1 / 40.2 | 35.1 / 36.4 |
+| Same, drafted tok/s¹ | 54.0 / 52.2 | 51.4 / 50.2 | 43.1 / 43.3 |
+| Same, drafts accepted | 76% | 73% | 74% |
+| Same, peak worker GiB, undrafted / drafted | 5.47 / 6.43 | **4.90 / 5.88** | 6.72 / 8.09 |
+| 24,181-token document: prompt s, decode tok/s | 24.9, 40.9 | 25.3, 40.5 | — |
+| Same, peak worker GiB; planted codes in answer | 7.84; 3/3 | **7.30**; 3/3 | — |
+| Roman-numeral task, seeds 1–9 passing² | 9/9 | 8/9 | — |
+| Same, tokens and seconds for all nine | 8,619, 170 s | 17,138, 356 s | — |
+| 38 prompts: facts / code / tool calls | 12/12, 8/9, 3/3 | 12/12, 8/9, 3/3 | — |
+| 38 prompts: tokens, time, median tok/s | 42,555, 1,038 s, 48.7 | 46,131, 1,144 s, 45.2 | — |
+| 38 prompts: peak footprint / system rise GB | 10.3 / 12.7 | **9.5 / 11.3** | — |
+
+¹ Two fresh workers each, the second round in reverse order. Greedy, effort none, 128-token cap.
+² Sampled, effort high. QUASAR's seed 5 raised `KeyError: 'IV'`. Its answers were 1,373–2,464 tokens
+against ISTA's 582–2,418.
+
+KLD and perplexity: `llama-perplexity`, fourteen 2,048-token chunks each of `code.txt` and `prose.txt`,
+against the logits of Q6 with the BF16 table (saved for the [n-gram table
+comparison](#qwen4-n-gram-table-type-uncommitted)); a BF16 reference was not available. The 38-prompt
+failures: ISTA the expression evaluator, QUASAR the Roman numerals.
+
+**Reading.** Against Q6, QUASAR diverges about as much as ISTA (6% less on prose, the same on code,
+the same top-token agreement), but its perplexity is much lower: below Q6's on prose and half ISTA's
+excess on code. Its differences from Q6 lean towards the actual next token, as weights trained after
+quantization would. Both test texts are public (llama.cpp's build documentation, Python's `heapq.py`),
+so training on similar data could explain part of it. QUASAR decodes as fast undrafted (the Q3_K
+experts cost nothing measurable), 4% slower drafted (fewer drafts accepted), and uses 0.5–0.8 GB less
+memory. On the graded tasks the two tie; QUASAR reasoned longer, twice as long on the Roman-numeral
+seeds and 8% more tokens over the 38 prompts. Not tested: QUASAR's Q4_K_M against the app's Q4
+(its Q6_K: [below](#qwen4-quasar-qat-q6_k-against-ud-q6_k_xl-uncommitted)), its own n-gram tables,
+vision, contexts beyond 24k. Scripts and results:
+`/Volumes/Data/moeshift-scratch/qwen4/quasar/` (`get.sh`, `prep.sh`, `kld.sh`, `run.sh`, `run.log`)
+and `/Volumes/Data/moeshift-scratch/ab-coder-ink/out-qwen4-{ista-bf16,quasar}/`.
+
+## Qwen4 QUASAR-QAT Q6_K against UD-Q6_K_XL (uncommitted)
+
+Measured 2026-12-12. QUASAR's Q6_K (same revision, 30.61 GB shard 1, SHA-256 `2f3ee12f…`) against the
+app's default, Unsloth's UD-Q6_K_XL (December 7, 30.45 GB). QUASAR's card claims 15.1% lower
+Wiki-2048 KLD than UD-Q6_K_XL. Both have Q6_K experts (UD keeps one layer's at Q8_0; 25 GB of
+experts each) and Q8_0 for most other weights; QUASAR keeps attention K and V in 10 of the 11
+attention layers and the hyper-connection projections in BF16 where UD uses Q8_0. Both used ISTA's
+BF16 n-gram table, were prepared on the internal SSD (25 GB of experts plus a 41 GB stripped GGUF)
+and ran with the current build and the Qwen4 app profile, as in the IQ3_S comparison above.
+
+The reference is Unsloth's UD-Q8_K_XL (December 4 revision, experts prepared on the Data drive) with
+the same BF16 table: comparing two Q6 files against one of them would favour that one. Its prose /
+code perplexity is 2.527 / 1.413.
+
+| | UD-Q6_K_XL (app) | QUASAR Q6_K |
+|---|---:|---:|
+| Prose against Q8: mean KLD, 99th percentile, same top token | 0.0316, 0.517, 95.65% | **0.0300, 0.472**, 95.71% |
+| Code against Q8: mean KLD, 99th percentile, same top token | 0.0208, 0.391, 97.55% | **0.0168, 0.320, 97.90%** |
+| Prose / code perplexity | 2.534 / 1.419 | 2.544 / 1.420 |
+| Eight short prompts, undrafted tok/s¹ | 34.9 / 34.3 | 34.2 / 35.4 |
+| Same, drafted tok/s¹ | 43.0 / 41.1 | 43.4 / 39.4 |
+| Same, drafts accepted | 73.8% | 73.0% |
+| Same, peak worker GiB, undrafted / drafted | 6.75 / 8.09 | 7.04 / 8.24 |
+| 24,181-token document: prompt s, decode tok/s | 25.5, 39.7 | 25.9, 36.4 |
+| Same, peak worker GiB; planted codes in answer | 8.92; 3/3 | 9.11; 3/3 |
+| Roman-numeral task, seeds 1–9 / 10–27 / all passing² | 5/9, 14/18, 19/27 | 4/9, 15/18, 19/27 |
+| Same, tokens and seconds for all 27³ | 44,221, 967 s | 46,396, 1,049 s |
+| 38 prompts: facts / code / tool calls | 12/12, 8/9, 3/3 | 12/12, 7/9, 3/3 |
+| 38 prompts: tokens, time, median tok/s | 44,823, 1,151 s, 39.9 | 43,490, 1,129 s, 41.4 |
+| 38 prompts: median prompt s, drafts accepted | 0.89, 62.2% | 0.92, 62.9% |
+| 38 prompts: peak footprint / system rise GB | 11.9 / 14.5 | 12.2 / 14.4 |
+| 38 prompts: internal SSD reads | 1.67 TB | 1.83 TB |
+
+¹ Two fresh workers each, the second round in reverse order. Greedy, effort none, 128-token cap.
+² Sampled, effort high, 8,192-token cap. Seeds 10–27 alternated between the two models.
+³ During seed 10 a helper script of mine read a 30 GB file into memory and swap rose from 0.3 to
+1.8 GB; this can slow that seed but not change its sampled answer.
+
+UD-Q6_K_XL reproduced its December 6 `f16` results exactly: the same seeds 1–9 failures, 14/18 on
+seeds 10–27, and 44,823 tokens over the 38 prompts. The 38-prompt failures: UD the Roman numerals;
+QUASAR the LRU cache (an assertion) and the expression evaluator (`+-+3` gave 3). The two returned
+the same answer on 5 of 38 prompts. Failures on the Roman task were of the same kinds for both
+(rejecting a valid numeral, accepting an invalid one, a missing key).
+
+**Reading.** QUASAR's Q6_K is closer to Q8: 5% lower mean KLD on prose and 19% on code, with 9–18%
+lower 99th percentiles. That is the direction the card claims, measured against Q8 rather than BF16
+on other texts. Unlike its IQ3_S, its perplexity is no lower than UD's (within error on both texts).
+Both are already very close to Q8: the same top token as Q8 at 95.7% and 97.5–97.9%. Speed, memory and
+graded tasks are the same within the noise of single runs; the 8% slower document decode is one run
+each, and QUASAR uses 0.15–0.3 GiB more memory, consistent with its BF16 attention weights. Not tested:
+Q8 against BF16, QUASAR's Q4_K_M, contexts beyond 24k. Scripts and results:
+`/Volumes/Data/moeshift-scratch/qwen4/quasar/q6/` (`get.sh`, `prep.sh`, `kld.sh`, `run.sh`,
+`roman27.sh`, logs), `/Volumes/Data/moeshift-scratch/qwen4/quasar/` (`*-q6r*`, `roman-{q6,quasar6}/`,
+the two `-32000` document runs) and `/Volumes/Data/moeshift-scratch/ab-coder-ink/out-qwen4-{q6-now,quasar6}/`.
+
+## Qwen4 Unbound 1.4 Q6_K against UD-Q6_K_XL (uncommitted)
+
+Measured 2026-12-13. Unbound 1.4 (`nokeepai/Qwen4-35B-A3B-Unbound-GGUF`, revision `5602bf05`, the `v1.4`
+tag) is nokeep labs' fine-tune of Qwen4-35B-A3B: refusals edited out of the weights, an output-layer
+repair against replies in the wrong language, and preference training on coding, tool use, roleplay
+and multilingual chat. Its card reports, on BF16, 13% fewer thinking tokens at high effort than 1.3 and
+more tool calls and MMLU answers right than stock. The Q6_K shard 1 (31.58 GB, SHA-256 `629ebca6…`)
+keeps the December 7 MTP head; its experts are Q6_K with 12 down and 11 up projections in Q8_0, and
+the MTP layer's in Q4_0 (28 GB of experts against UD's 25 GB). Its shipped n-gram tables are
+byte-identical to ISTA's and Unsloth's, so it used ISTA's BF16 table like the app. Its chat template
+differs from stock only in how earlier assistant turns are marked for training; the rendered text is
+the same. Prepared on the internal SSD, with the current build (unchanged since the QUASAR Q6 run) and
+the Qwen4 app profile. UD's Roman-numeral seeds and 38 prompts are that run's; speed and the document
+ran again for both.
+
+| | UD-Q6_K_XL (app) | Unbound 1.4 Q6_K |
+|---|---:|---:|
+| Prose against stock Q8: mean KLD, same top token¹ | 0.032, 95.7% | 0.089, 92.9% |
+| Code against stock Q8: mean KLD, same top token¹ | 0.021, 97.5% | 0.047, 96.4% |
+| Prose / code perplexity (Q8: 2.527 / 1.413) | 2.534 / 1.419 | 2.608 / 1.428 |
+| Eight short prompts, undrafted tok/s² | 35.3 / 35.3 | 34.7 / 35.7 |
+| Same, drafted tok/s² | 43.6 / 43.1 | 41.5 / 41.6 |
+| Same, drafts accepted | 73.8% | 70.6% |
+| Same, peak worker GiB, undrafted / drafted | 6.75 / 8.09 | 6.86 / 7.83 |
+| 24,181-token document: prompt s, decode tok/s³ | 25.6, 41.3 | 25.6, 35.4 |
+| Same, peak worker GiB; planted codes in answer | 8.92; 3/3 | 8.82; 3/3 |
+| **Roman-numeral task, seeds 1–27 passing⁴** | 19/27 | **26/27** |
+| Same, tokens (median per answer) and seconds for all 27 | 44,221 (1,390), 967 s | **26,884 (954), 563 s** |
+| **38 prompts: facts / code / tool calls** | 12/12, 8/9, 3/3 | 12/12, **9/9**, 3/3 |
+| 38 prompts: tokens, time, median tok/s | 44,823, 1,151 s, 39.9 | **33,851, 859 s**, 40.6 |
+| 38 prompts: median prompt s, drafts accepted | 0.89, 62.2% | 0.93, 67.3% |
+| 38 prompts: peak footprint / system rise GB | 11.9 / 14.5 | 11.6 / 14.8 |
+| 38 prompts: internal SSD reads | 1.67 TB | 1.35 TB |
+
+¹ For a fine-tune this measures how far the weights moved from stock, not quantization error or quality.
+² Two fresh workers each, the second round in reverse order. Greedy, effort none, 128-token cap. Unbound's
+eight answers were 805 tokens in total, UD's 759.
+³ One run each; UD decoded 39.7 tok/s on the same document the day before, and QUASAR's Q6_K 36.4.
+⁴ Sampled, effort high, 8,192-token cap. Unbound's one failure (seed 18) rejected "I"; UD's eight are
+listed in the QUASAR Q6_K section. 26/27 against 19/27: Fisher's exact test p = 0.024.
+
+**Reading.** The fine-tune moved Qwen4 about three times as far from stock as Q6 quantization does on
+prose and twice as far on code, and raised perplexity on these two texts by 3% and 1%. On the graded
+tasks it was better and shorter: 26 of 27 Roman-numeral seeds against 19 (significant, unlike the
+quantization and KV-type differences on this task above), all nine 38-prompt code tasks, 39% fewer tokens on the
+Roman task and 24% fewer over the 38 prompts, finishing them 25% sooner. Its factual answers were shorter
+("Titan." where UD added a sentence). Decode speed is the same undrafted; drafting accepted fewer drafts
+on the short prompts (4–5% slower) and more over the 38 prompts. Memory is the same within 0.3 GB.
+**Long context.** The same kind of document with three planted access codes, at four lengths up to
+the apps' 131,072-token context, greedy, thinking off, a fresh worker per run with the app profile,
+the two models alternating. Prompt s / decode tok/s / peak worker GiB, UD then Unbound:
+
+| Prompt tokens | UD-Q6_K_XL (app) | Unbound 1.4 Q6_K | Codes in answer |
+|---:|---:|---:|---:|
+| 49,234 | 68.6 / 34.3 / 11.87 | 67.8 / 33.5 / 11.77 | 3/3, 3/3 |
+| 74,254 | 120.4 / 32.9 / 13.24 | 118.0 / 32.2 / 13.14 | 3/3, 3/3 |
+| 96,531 | 174.1 / 32.7 / 14.34 | 173.1 / 29.7 / 14.19 | 3/3, 3/3 |
+| 124,916 | 260.9 / 30.6 / 16.85 | 257.2 / 30.9 / 16.75 | 3/3, 3/3 |
+
+Both found all three codes and summarized the first source file correctly at every length. Prompts ran
+at the same speed (479–486 tok/s at 125k), Unbound peaked 0.1 GiB lower, and decode was within 3% except
+at 96.5k (9%, one run each). Swap stayed at 0.75 GB throughout. The 125k UD result matches the KV-type
+test's `f16` run (262.1 s, 30.2 tok/s, 18.14 GB peak, which is 16.89 GiB).
+
+Not tested: refusals and other uncensored behaviour, the languages its output-layer repair targets,
+tool calls through a client, reasoning over long documents beyond the planted codes, vision. Scripts and results:
+`/Volumes/Data/moeshift-scratch/qwen4/unbound/` (`get.sh`, `prep.sh`, `run.sh`, `run.log`, `ctx/`),
+`/Volumes/Data/moeshift-scratch/qwen4/quasar/` (`*-ubr*`, `roman-unbound6/`, `*-32000-ub.json`, KLD logs
+under `q6/`) and `/Volumes/Data/moeshift-scratch/ab-coder-ink/out-qwen4-unbound6/`.
+
 ## Not tested
 
 - Prompt lengths other than 313–6,060 and 12,121 tokens (see the P1 and P2
