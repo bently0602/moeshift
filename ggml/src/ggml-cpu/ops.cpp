@@ -10548,8 +10548,9 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
 
     const bool kda = (neg0 == S_v);
 
-    // state is 3D (S_v*S_v*H, K, n_seqs); K is the snapshot slot count.
-    const int64_t K = src_state->ne[1];
+    // Multi-update tokens specify the output count independently of the input shape.
+    const int64_t K = dst->op_params[0] ? dst->op_params[0] : src_state->ne[1];
+    const int64_t stride = dst->op_params[1] ? dst->op_params[1] : 1;
     GGML_ASSERT(K >= 1);
     // per-seq stride in floats (slot 0 of seq s lives at state + s * seq_stride)
     const int64_t state_seq_stride = src_state->nb[2] / sizeof(float);
@@ -10568,9 +10569,9 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
     float * attn_out_base  = (float *)dst->data;
     float * state_out_base = (float *)dst->data + attn_score_elems;
 
-    // snapshot slot mapping: target_slot = t - shift. When n_tokens < K only the last
+    // Align the final token boundary with slot K-1. When fewer tokens arrive, only the last
     // n_tokens slots are written; earlier slots are left untouched (caller-owned).
-    const int64_t shift = n_tokens - K;
+    const int64_t shift = n_tokens / stride - K;
 
     const float * state_in_base = (const float *)src_state->data;
 
@@ -10650,8 +10651,8 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
 
             attn_data += S_v * H; // advance to next token
 
-            if (K > 1) {
-                const int64_t target_slot = t - shift;
+            if (K > 1 && (t + 1) % stride == 0) {
+                const int64_t target_slot = t / stride - shift;
                 if (target_slot >= 0 && target_slot < K) {
                     float * curr_state_o = state_out_base + target_slot * state_size_per_snap +
                                      (iv3 * H + iv1) * S_v * S_v;

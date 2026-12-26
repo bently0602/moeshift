@@ -1118,6 +1118,8 @@ struct common_prompt_checkpoint {
 
     common_state_buffer data_tgt;
     common_state_buffer data_dft;
+    // MTP pairs the first token after this checkpoint with the preceding target row.
+    std::vector<float> mtp_pending_h;
 
     size_t size() const;
 

@@ -17,8 +17,45 @@ Edit the model profile in `~/.config/moeshift/config.json`:
 
 The three `args` entries also accept CLI overrides with the corresponding
 `--` names. Runtime tuning is read from JSON, not inherited shell exports.
-Both shipped profiles use window 12, prefetch depth 3 and 24 protected
-slots; see [protected decode cache](protected-decode-cache.md).
+The [model profiles](../../configs/README.md) set the expert bank sizes
+and [protected decode cache](protected-decode-cache.md) for each model.
+
+## NemoChonk prompt batches
+
+NemoChonk's attention indexer scores each new token against the cached keys.
+Larger batches reduce expert reads, but the temporary score tensors grow with
+both dimensions. The server checks the number of tokens already in the slot
+at the start of each batch, including any prefix restored from cache.
+
+| Tokens already in the slot | Maximum new prompt tokens |
+|---:|---:|
+| 0–16,383 | 4,096 |
+| 16,384–49,151 | 2,048 |
+| 49,152–98,303 | 1,024 |
+| 98,304 and above | 512 |
+
+The app and setup wizard set `args.prefill-max-tokens` to 4,096. A smaller
+configured maximum still applies at every step. To use this schedule with
+an older standalone JSON profile, change that field from 512 to 4,096.
+Leave `moe-prefill-bank` at 512. It counts expert slots shared across layers.
+NemoChonk uses this bank at every batch size. Checkpoint placement and
+MTP verification keep their existing limits.
+See the [long-context measurements](../../MACM5MAX36GB.md#nemochonk-long-context-prefill-batch-limits).
+
+### NemoChonk indexer memory
+
+For single-stream prefill the attention indexer scores queries in smaller
+groups within a batch. A group keeps all the cached keys and all four heads
+for each query. With 65,536 keys, for example, 128 query rows produce a
+128 MiB FP32 score tensor. The next group can reuse the same space after
+top-k selection. The graph joins the selected key indices in query order
+before building the attention mask.
+
+The query groups do not split expert batches, change the 2,048-key selection
+limit or alter prompt checkpoints. Small inputs and multiple streams keep
+the original single group. The 128 MiB budget applies to one score tensor.
+The transpose, top-k workspace, final mask and other layers also need memory.
+See the [allocation and output checks](../../MACM5MAX36GB.md#nemochonk-indexer-query-groups).
 
 ## Execution and phase transitions
 
@@ -33,8 +70,8 @@ The Inkling 2 Mini profile keeps two and also splits the batch before the latest
 user message, so that an edited or retried message restores the checkpoint taken
 there; it does so only when at least 512 tokens precede that message, since the
 extra batch can reread most experts (about 0.6 s) and a shorter prefix does not
-save that back. Batches of 1,024 tokens or more use the prefill
-pipeline (below). Smaller ones read only the experts they use into the shared
+save that back. On Qwen profiles with staging enabled, batches of 1,024
+tokens or more use the prefill pipeline (below). Smaller ones read only the experts they use into the shared
 bank, which is reused across layers: 512 slots cover Flash Next's 512 experts;
 256 cover Qwen3.6's 256 experts. Inkling 2 Mini's 128-slot bank serves every
 prefill batch; with several bounded reads of adjacent experts, it reads a run of

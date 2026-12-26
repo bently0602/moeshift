@@ -146,7 +146,7 @@ final class AppModel: ObservableObject {
     private var draftTask: Task<Void, Never>?
 
     /// A model prepared before its profile had a draft model gets the draft in the background; the
-    /// engine uses it from its next start and drafts from repeated text alone until then.
+    /// engine uses the profile fallback until its next start.
     private func fetchDraftIfMissing(_ installed: InstalledModel) {
         guard let draft = spec.draft, installed.draft == nil, draftTask == nil else { return }
         let folder = URL(fileURLWithPath: settings.modelFolder)

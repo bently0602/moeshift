@@ -9,6 +9,7 @@
 
 // TODO: replace with #include "llama-ext.h" in the future
 #include "../src/llama-arch.h"
+#include "../src/llama-ext.h"
 #include "../src/llama-model-saver.h"
 
 #include <cinttypes>
@@ -233,6 +234,20 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe) {
     ms.add_kv(LLM_KV_SSM_STATE_SIZE,            uint32_t(128));
     ms.add_kv(LLM_KV_SSM_TIME_STEP_RANK,        n_head);
     ms.add_kv(LLM_KV_SSM_GROUP_COUNT,           arch == LLM_ARCH_PLAMO2 ? 0 : uint32_t(2));
+    if (arch == LLM_ARCH_NEMOCHONK) {
+        std::vector<uint32_t> kv(n_layer), ff(n_layer), ff_exp(n_layer);
+        kv[1] = 1;
+        ff[0] = ff_exp[1] = n_ff;
+        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV, kv);
+        ms.add_kv(LLM_KV_FEED_FORWARD_LENGTH, ff);
+        ms.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, ff_exp);
+        ms.add_kv(LLM_KV_SSM_INNER_SIZE,        n_head*64);
+        ms.add_kv(LLM_KV_HYPER_CONNECTION_COUNT, uint32_t(3));
+        ms.add_kv(LLM_KV_ROUTER_BIAS_SPACE,     "logit");
+        ms.add_kv(LLM_KV_MOE_LATENT_SIZE,       n_embd/2);
+        ms.add_kv(LLM_KV_EXPERT_WEIGHTS_SCALE,  3.16f);
+        ms.add_kv(LLM_KV_EXPERT_WEIGHTS_NORM,   true);
+    }
     ms.add_kv(LLM_KV_KDA_HEAD_DIM,              uint32_t(128));
     ms.add_kv(LLM_KV_WKV_HEAD_SIZE,             n_embd/n_head);
     ms.add_kv(LLM_KV_SHORTCONV_L_CACHE,         uint32_t(3));
@@ -347,6 +362,56 @@ static std::vector<float> get_logits(
     return ret;
 }
 
+// DFlash2 reads every prompt position. Its last feature is the same normalized
+// stream readout the standalone MTP head receives.
+static void check_nemochonk_readouts(llama_model * model, llama_context * ctx, const std::vector<llama_token> & tokens) {
+    const uint32_t last = llama_model_n_layer(model) - 1;
+    const size_t bytes = 3 * llama_model_n_embd(model) * sizeof(float);
+    llama_memory_clear(llama_get_memory(ctx), true);
+    llama_set_embeddings_pre_norm(ctx, true, false);
+    llama_set_embeddings_layer_inp(ctx, 0, true);
+    llama_set_embeddings_layer_inp(ctx, last, true);
+    std::vector<llama_token> prompt(tokens.begin(), tokens.begin() + 3);
+    if (llama_decode(ctx, llama_batch_get_one(prompt.data(), prompt.size()))) {
+        throw std::runtime_error("NemoChonk readout extraction failed");
+    }
+    const float * first = llama_get_embeddings_layer_inp(ctx, 0);
+    const float * final = llama_get_embeddings_layer_inp(ctx, last);
+    if (std::memcmp(first, final, bytes) == 0 || std::memcmp(final, llama_get_embeddings_pre_norm(ctx), bytes) != 0) {
+        throw std::runtime_error("incorrect NemoChonk draft readouts");
+    }
+    llama_set_embeddings_layer_inp(ctx, 0, false);
+    llama_set_embeddings_layer_inp(ctx, last, false);
+    llama_set_embeddings_pre_norm(ctx, false, false);
+}
+
+// A rejected draft discards complete tokens, each containing three delta updates.
+static void check_nemochonk_rollback(llama_model * model, const std::vector<llama_token> & tokens) {
+    llama_context_params params = llama_context_default_params();
+    params.n_ctx = 128;
+    params.n_rs_seq = 2;
+    llama_context_ptr ctx(llama_init_from_model(model, params));
+    if (!ctx || llama_n_rs_seq(ctx.get()) != 2) {
+        throw std::runtime_error("missing NemoChonk rollback support");
+    }
+    const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+    for (int length : {2, 3, 4}) for (int rejected : {1, 2}) {
+        llama_memory_clear(llama_get_memory(ctx.get()), true);
+        const auto expected = get_logits(model, ctx.get(), {tokens.begin(), tokens.begin() + length});
+        if (!llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, length - rejected, -1)) {
+            throw std::runtime_error("NemoChonk failed to roll back draft tokens");
+        }
+        std::vector<llama_token> replay(tokens.begin() + length - rejected, tokens.begin() + length);
+        if (llama_decode(ctx.get(), llama_batch_get_one(replay.data(), rejected))) {
+            throw std::runtime_error("NemoChonk failed to replay rejected tokens");
+        }
+        const float * actual = llama_get_logits_ith(ctx.get(), -1);
+        if (!(nmse({expected.end() - n_vocab, expected.end()}, {actual, actual + n_vocab}) < 1e-6)) {
+            throw std::runtime_error("NemoChonk recurrent rollback changed the replay logits");
+        }
+    }
+}
+
 static bool moe_mandatory(const llm_arch arch) {
     switch (arch) {
         case LLM_ARCH_LLAMA4:
@@ -385,6 +450,7 @@ static bool moe_mandatory(const llm_arch arch) {
         case LLM_ARCH_INKLING2_LOOP:
         case LLM_ARCH_KIMI_LINEAR:
         case LLM_ARCH_STEP35:
+        case LLM_ARCH_NEMOCHONK:
         case LLM_ARCH_MISTRAL4:
             return true;
         default:
@@ -611,6 +677,10 @@ static int test_backends(const llm_arch target_arch, const size_t seed, const gg
                     if (dc.split_mode != LLAMA_SPLIT_MODE_TENSOR || llm_arch_supports_sm_tensor(arch)) {
                         model_and_ctx_dev = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, dc.devs, dc.split_mode, encode);
                         logits_dev = get_logits(model_and_ctx_dev.first.get(), model_and_ctx_dev.second.get(), tokens, encode);
+                        if (arch == LLM_ARCH_NEMOCHONK) {
+                            check_nemochonk_rollback(model_and_ctx_dev.first.get(), tokens);
+                            check_nemochonk_readouts(model_and_ctx_dev.first.get(), model_and_ctx_dev.second.get(), tokens);
+                        }
                         const double nmse_val = nmse(logits_cpu, logits_dev);
                         snprintf(nmse_str, sizeof(nmse_str), "(%.2e)", nmse_val);
                         status_nmse = "\033[1;32mOK\033[0m";

@@ -2824,6 +2824,7 @@ kernel void kernel_rwkv_wkv7_f32(
 constant short FC_gated_delta_net_ne20 [[function_constant(FC_GATED_DELTA_NET + 0)]];
 constant short FC_gated_delta_net_ne30 [[function_constant(FC_GATED_DELTA_NET + 1)]];
 constant short FC_gated_delta_net_K    [[function_constant(FC_GATED_DELTA_NET + 2)]];
+constant short FC_gated_delta_net_step [[function_constant(FC_GATED_DELTA_NET + 3)]];
 
 #if 1
 template<short NSG>
@@ -2857,9 +2858,11 @@ kernel void kernel_gated_delta_net_impl(
 
     const float scale = 1.0f / sqrt((float)S_v);
 
-    // input state layout (D, K, n_seqs): per-seq stride is K*H*D; we read slot 0.
+    // Multi-update tokens use one input state per sequence, independent of the output count.
+    const int step = FC_gated_delta_net_step;
+    const int input_slots = step == 1 ? K : 1;
     // state is stored transposed: M[i20][is] = S[is][i20], so row i20 is contiguous
-    const uint state_in_base = (i23*K*args.ne21 + i21)*S_v*S_v + i20*S_v;
+    const uint state_in_base = (i23*input_slots*args.ne21 + i21)*S_v*S_v + i20*S_v;
     // a one-token step can read its row of the recurrent cache instead of a gathered copy
     device const float * s_ptr = args.nb_s_rows > 0
         ? (device const float *) (s + (uint64_t) ((device const int32_t *) s_rows)[i23]*args.nb_s_rows) + (i21*S_v + i20)*S_v
@@ -2881,9 +2884,9 @@ kernel void kernel_gated_delta_net_impl(
     device const float * b_ptr = (device const float *) (b) + (i23*args.ne22*args.ne21 + i21);
     device const float * g_ptr = (device const float *) (g) + (i23*args.ne22*args.ne21 + i21)*G;
 
-    // snapshot slot mapping: target_slot = t - shift. When n_tokens < K, only the last
+    // Align the final token boundary with slot K-1. When n_tokens < K, only the last
     // n_tokens slots are written; earlier slots are left untouched (caller-owned).
-    const int shift = (int)args.ne22 - (int)K;
+    const int shift = (int)args.ne22 / step - (int)K;
 
     // output state base offset: after attention scores
     const uint attn_size = args.ne22 * args.ne21 * S_v * args.ne23;
@@ -2940,8 +2943,8 @@ kernel void kernel_gated_delta_net_impl(
         b_ptr += args.ne21;
         g_ptr += args.ne21*G;
 
-        if (K > 1) {
-            const int target_slot = (int)t - shift;
+        if (K > 1 && (t + 1) % step == 0) {
+            const int target_slot = (int)t / step - shift;
             if (target_slot >= 0 && target_slot < (int)K) {
                 device float * dst_state = (device float *) (dst) + attn_size + (uint)target_slot * state_size_per_snap + state_out_base;
                 FOR_UNROLL (short j = 0; j < NSG; j++) {

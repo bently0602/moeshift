@@ -6195,6 +6195,19 @@ struct ggml_tensor * ggml_gated_delta_net(
         struct ggml_tensor  * g,
         struct ggml_tensor  * beta,
         struct ggml_tensor  * state) {
+    return ggml_gated_delta_net_snapshots(ctx, q, k, v, g, beta, state, state->ne[1], 1);
+}
+
+struct ggml_tensor * ggml_gated_delta_net_snapshots(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * v,
+        struct ggml_tensor  * g,
+        struct ggml_tensor  * beta,
+        struct ggml_tensor  * state,
+        int32_t               n_snapshots,
+        int32_t               updates_per_token) {
     GGML_ASSERT(ggml_is_contiguous_rows(q));
     GGML_ASSERT(ggml_is_contiguous_rows(k));
     GGML_ASSERT(ggml_is_contiguous_rows(v));
@@ -6218,11 +6231,15 @@ struct ggml_tensor * ggml_gated_delta_net(
     GGML_ASSERT(g->ne[0] == 1 || g->ne[0] == S_v);
     GGML_ASSERT(beta->ne[0] == 1);
 
-    // state is a 3D tensor (S_v*S_v*H, K, n_seqs). K is the snapshot slot count.
+    // The original API uses the input slot count to size the output. Multi-update
+    // tokens need only the initial state and specify the output slot count separately.
     GGML_ASSERT(state->ne[0] == S_v * S_v * H);
     GGML_ASSERT(state->ne[2] == n_seqs);
     GGML_ASSERT(state->ne[3] == 1);
-    const int64_t K = state->ne[1];
+    GGML_ASSERT(n_snapshots >= 1 && updates_per_token >= 1 && n_tokens % updates_per_token == 0);
+    GGML_ASSERT(state->ne[1] == (updates_per_token == 1 ? n_snapshots : 1));
+    GGML_ASSERT(n_snapshots <= INT16_MAX && updates_per_token <= INT16_MAX);
+    const int64_t K = n_snapshots;
     const int64_t state_rows = K * S_v * n_seqs;
     const int64_t ne[4] = { S_v * H, n_tokens * n_seqs + state_rows, 1, 1 };
     struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
@@ -6234,6 +6251,10 @@ struct ggml_tensor * ggml_gated_delta_net(
     result->src[3] = g;
     result->src[4] = beta;
     result->src[5] = state;
+    if (updates_per_token > 1) {
+        ggml_set_op_params_i32(result, 0, n_snapshots);
+        ggml_set_op_params_i32(result, 1, updates_per_token);
+    }
 
     return result;
 }

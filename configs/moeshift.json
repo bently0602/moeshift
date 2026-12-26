@@ -252,6 +252,43 @@
         "LLAMA_MOE_DECODE_ROWS": 3,
         "GGML_METAL_MV_EXACT_ROWS": 1
       }
+    },
+    "nemochonk-nano-95b-a7b-preview-gsq-rco-iq3-s": {
+      "args": {
+        "model": "/path/to/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf",
+        "moe-experts": "/path/to/experts",
+        "ctx-size": 131072,
+        "ctx-checkpoints": 1,
+        "cache-ram": 1024,
+        "prefill-max-tokens": 4096,
+        "moe-prefill-bank": 512,
+        "moe-decode-bank": 0,
+        "n-gpu-layers": 99,
+        "flash-attn": "on",
+        "cache-type-k": "f16",
+        "cache-type-v": "f16",
+        "threads": 10,
+        "no-mmap": true,
+        "fit": "off",
+        "spec-type": "draft-mtp",
+        "spec-draft-model": "/path/to/mtp-Nano-95B-A7B-Q6_K.gguf",
+        "spec-draft-n-max": 2,
+        "spec-draft-p-min": "0.6",
+        "reasoning-effort": "high",
+        "tools": "read_file,file_glob_search,grep_search,get_datetime",
+        "alias": "nemochonk-nano-95b-a7b-preview-gsq-rco-iq3-s"
+      },
+      "env": {
+        "LLAMA_MOE_QUIET": 1,
+        "LLAMA_GPU_KEEPALIVE": 1,
+        "LLAMA_MOE_DECODE_WINDOW": 22,
+        "LLAMA_MOE_LOOKAHEAD_PREFETCH": 1,
+        "LLAMA_MOE_PREFETCH_READ": 8,
+        "LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH": 8,
+        "LLAMA_MOE_PREFILL_PIPELINE": 0,
+        "LLAMA_MOE_PROTECTED_SLOTS": 0,
+        "LLAMA_MOE_DECODE_ROWS": 3
+      }
     }
   }
 }

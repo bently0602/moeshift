@@ -9,8 +9,10 @@ int main() {
     ggml_backend_load_all();
     auto backend = ggml_backend_init_by_name("MTL0", nullptr);
     if (!backend) throw std::runtime_error("Metal is required");
-    for (auto type : {GGML_TYPE_F32, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0})
-    for (int rows : {1, 3}) for (int mask = 0; mask < 4; ++mask) {
+    // The NemoChonk IQ3_S checkpoint mixes four quantizations across expert matrices.
+    for (auto type : {GGML_TYPE_F32, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0,
+                      GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S})
+    for (int rows : {1, 2, 3}) for (int mask = 0; mask < 4; ++mask) {
         auto * ctx = ggml_init({1024*1024, nullptr, true});
         auto * weights = ggml_new_tensor_3d(ctx, type, 256, 4, 2);
         auto * input = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 256, 1, rows);
@@ -30,12 +32,17 @@ int main() {
         for (size_t i = 0; i < w.size(); ++i) w[i] = std::sin(float(i) * 0.1f);
         for (size_t i = 0; i < x.size(); ++i) x[i] = std::cos(float(i) * 0.2f);
         std::vector<uint8_t> quantized(ggml_nbytes(weights));
-        ggml_quantize_chunk(type, w.data(), quantized.data(), 0, 8, 256, nullptr);
+        std::vector<float> importance(256, 1.0f);
+        ggml_quantize_chunk(type, w.data(), quantized.data(), 0, 8, 256,
+                            ggml_quantize_requires_imatrix(type) ? importance.data() : nullptr);
         std::vector<int32_t> slots(2*rows);
-        for (int r=0; r<rows; ++r) for (int e=0; e<2; ++e)
-            slots[2*r+e] = mask & (1<<e) ? -e-1 : e;
         std::vector<int32_t> unsigned_slots(2*rows);
-        for (int i = 0; i < 2*rows; ++i) unsigned_slots[i] = i%2;
+        for (int r = 0; r < rows; ++r) for (int e = 0; e < 2; ++e) {
+            // The same expert can have a different router rank in each verification row.
+            const int id = (e + r) % 2;
+            unsigned_slots[2*r + e] = id;
+            slots[2*r + e] = mask & (1 << id) ? -id - 1 : id;
+        }
         ggml_backend_tensor_set(plain_ids, unsigned_slots.data(), 0, ggml_nbytes(plain_ids));
         ggml_backend_tensor_set(weights, quantized.data(), 0, ggml_nbytes(weights));
         ggml_backend_tensor_set(input, x.data(), 0, ggml_nbytes(input));

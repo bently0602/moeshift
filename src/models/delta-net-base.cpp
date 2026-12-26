@@ -550,11 +550,14 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
     const int64_t n_seqs       = s->ne[3];
     const int64_t n_seq_tokens = q->ne[2];
 
+    // NemoChonk expands each input token into several consecutive delta updates.
+    // The recurrent cache rolls back whole tokens, so retain only token boundaries.
+    const int64_t stride = arch == LLM_ARCH_NEMOCHONK ? hparams.ssm_householder_count : 1;
     const bool keep = cparams.n_rs_seq > 0;
 
     // A one-token step carries no draft and writes no snapshots; the memory then refuses to roll
     // it back (llama_memory_recurrent::rs_valid), so it costs the same as without rollback.
-    if (!keep || n_seq_tokens == 1) {
+    if (!keep || n_seq_tokens == stride) {
         auto attn_out = build_delta_net(q, k, v, g, b, s, il);
         ggml_tensor * output    = attn_out.first;
         ggml_tensor * new_state = attn_out.second;
@@ -572,11 +575,10 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
     const int64_t D = S_v * S_v * H_v;
     const int64_t K = cparams.n_rs_seq + 1;
 
-    // TODO: remove pad + simplify
-    ggml_tensor * s_3d     = ggml_reshape_3d(ctx0, s, D, 1, n_seqs);
-    ggml_tensor * s_3d_pad = ggml_pad       (ctx0, s_3d, 0, K - 1, 0, 0);
-
-    ggml_tensor * gdn_out = ggml_gated_delta_net(ctx0, q, k, v, g, b, s_3d_pad);
+    ggml_tensor * s_3d = ggml_reshape_3d(ctx0, s, D, 1, n_seqs);
+    ggml_tensor * gdn_out = stride > 1
+        ? ggml_gated_delta_net_snapshots(ctx0, q, k, v, g, b, s_3d, K, stride)
+        : ggml_gated_delta_net(ctx0, q, k, v, g, b, ggml_pad(ctx0, s_3d, 0, K - 1, 0, 0));
     if (n_seq_tokens > 1) {
         cb(gdn_out, LLAMA_TENSOR_NAME_FGDN_CH, il);
     } else {
@@ -597,7 +599,11 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
     const size_t row_size = hparams.n_embd_s() * ggml_element_size(ssm_states_all);
     for (int64_t k_i = 0; k_i < K; ++k_i) {
         const uint32_t cache_slot = (uint32_t) (K - 1 - k_i);
-        ggml_tensor * src = ggml_view_4d(ctx0, gdn_out,
+        // No kernel snapshot precedes the first update of a short verification batch.
+        if (stride > 1 && cache_slot * stride > n_seq_tokens) {
+            continue;
+        }
+        ggml_tensor * src = stride > 1 && cache_slot * stride == n_seq_tokens ? s : ggml_view_4d(ctx0, gdn_out,
             S_v, S_v, H_v, n_seqs,
             ggml_row_size(gdn_out->type, S_v),
             ggml_row_size(gdn_out->type, S_v * S_v),

@@ -841,8 +841,8 @@ install_timing start_demand(
             if (state.bindings.empty()) {
                 continue;
             }
-            if (!layer.ffn_down_exps ||
-                (!layer.ffn_gate_up_exps && (!layer.ffn_gate_exps || !layer.ffn_up_exps))) {
+            const bool has_up = layer.ffn_up_exps && (layer.ffn_gate_exps || model.arch == LLM_ARCH_NEMOCHONK);
+            if (!layer.ffn_down_exps || (!layer.ffn_gate_up_exps && !has_up)) {
                 throw std::runtime_error(format("incomplete MoE slot bindings for layer %zu", il));
             }
 
@@ -2019,10 +2019,9 @@ install_timing start_demand(
     // keep the bounded slot reader.
     void init_stage() {
 #if defined(__APPLE__) && TARGET_OS_OSX
-        // Only the Qwen expert FFN (build_qwen_moe_ffn) reads the staged views, so Inkling prefill
-        // uses the shared bank.
+        // Only the Qwen expert FFN (build_qwen_moe_ffn) reads the staged views.
         const char * pipeline = std::getenv("LLAMA_MOE_PREFILL_PIPELINE");
-        if (!llm_arch_supports_les(model.arch) || model.arch == LLM_ARCH_INKLING2_LOOP ||
+        if ((model.arch != LLM_ARCH_QWEN35MOE && model.arch != LLM_ARCH_QWEN4EXP) ||
             !std::getenv("LLAMA_LES_DECODE_BANK") || (pipeline && std::strcmp(pipeline, "0") == 0)) {
             return;
         }
@@ -3075,6 +3074,16 @@ void llama_moe_slot_runtime::add_process_ns(int64_t ns) {
     pimpl->process_ns.fetch_add(ns, std::memory_order_relaxed);
 }
 
+int llama_moe_slot_runtime::lookahead_target(int layer) const {
+    int next = layer + 1;
+    if (pimpl->model.arch == LLM_ARCH_NEMOCHONK) {
+        while (next <= pimpl->last_moe_layer && !uses_layer(next)) {
+            ++next;
+        }
+    }
+    return next <= pimpl->last_moe_layer ? next : -1;
+}
+
 bool llama_moe_slot_runtime::lookahead_prefetch_enabled() const {
     return pimpl->lookahead.enabled;
 }
@@ -3201,8 +3210,8 @@ void llama_moe_slot_runtime::set_adaptive_phase(int n_rows) {
         if (pimpl->decode_aliases) {
             moe_log("protected-cache: windows=%d max_total=%d policy=demand-lrfu half_life=32 visits extra_bytes=%zu",
                 protected_layers, widest, extra_bytes);
-        } else if (protected_layers) moe_log("protected-cache: layers=%d recent=15 protected=%d total=%d policy=demand-lrfu half_life=32 extra_bytes=%zu (%.4f MB/slot across layers)",
-            protected_layers, protected_slots, 15 + protected_slots,
+        } else if (protected_layers) moe_log("protected-cache: layers=%d recent=%d protected=%d total=%d policy=demand-lrfu half_life=32 extra_bytes=%zu (%.4f MB/slot across layers)",
+            protected_layers, widest - protected_slots, protected_slots, widest,
             extra_bytes, extra_bytes / (double) protected_slots / 1e6);
     }
     moe_log("adaptive phase=%s shared-bank=%zu windows=%d prefetch=%d",
@@ -3611,7 +3620,8 @@ void llama_moe_slot_runtime::process(
     }
     pimpl->unique_sum.fetch_add(n_unique, std::memory_order_relaxed);
 
-    if (lookahead_step && lookahead_pred) {
+    const int target = lookahead_step && lookahead_pred ? lookahead_target(layer) : -1;
+    if (target >= 0) {
         std::vector<int32_t> pred;
         pimpl->read_i32_ids(lookahead_pred, pred);
         if (n_rows > 1) {
@@ -3636,7 +3646,7 @@ void llama_moe_slot_runtime::process(
         // 它下一步淘汰时可以避开这些条目。不是预读 —— 不读任何字节。
         {
             std::lock_guard<std::mutex> lk(pimpl->pred_mtx);
-            pimpl->predicted[(size_t) layer + 1] = pred;
+            pimpl->predicted[(size_t) target] = pred;
         }
         // arm 前先去掉**目标层缓存里已有**的预测专家。
         //
@@ -3647,7 +3657,7 @@ void llama_moe_slot_runtime::process(
         std::vector<int32_t> need_read;
         need_read.reserve(pred.size());
         {
-            auto & tgt = pimpl->decode_state(layer + 1);
+            auto & tgt = pimpl->decode_state(target);
             if (&tgt != &state) {
                 std::lock_guard<std::mutex> lk(tgt.mutex);
                 for (int32_t e : pred) {
@@ -3662,18 +3672,15 @@ void llama_moe_slot_runtime::process(
 
         if (!need_read.empty()) {
             if (window_mode && !pending.empty()) {
-                pimpl->demand_next_layer = layer + 1;
+                pimpl->demand_next_layer = target;
                 pimpl->demand_next = std::move(need_read);
             } else {
-                pimpl->lookahead.arm(layer + 1, need_read);
+                pimpl->lookahead.arm(target, need_read);
             }
         }
-        
-        // 记下「给层 layer+1 的预测」，供 layer+1 的扫描记录用。
-        // 注意预测本身是用层 layer 的 hidden 算的（见 qwen35moe.cpp），所以
-        // 层 0 永远拿不到预测 —— 预读覆盖率的结构性上界是 39/40。
-        if (pimpl->sweep_fp && layer + 1 < (int) pimpl->sweep_pred.size()) {
-            pimpl->sweep_pred[layer + 1] = pred;
+
+        if (pimpl->sweep_fp && target < (int) pimpl->sweep_pred.size()) {
+            pimpl->sweep_pred[target] = pred;
         }
     }
 

@@ -2574,6 +2574,19 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
         params.extra_context[el.first] = json::parse(el.second);
     }
 
+    // NemoChonk has low, high and max. Medium uses high with the server's
+    // medium budget. Low is the smallest effort the template accepts.
+    if (src.find("[MODEL_SETTINGS]") != std::string::npos &&
+        src.find("reasoning_effort must be low, high or max") != std::string::npos &&
+        !params.extra_context.contains("reasoning_effort")) {
+        const auto & effort = inputs.reasoning_effort;
+        if (!inputs.enable_thinking || effort == "low") {
+            params.extra_context["reasoning_effort"] = "low";
+        } else if (effort == "max" || effort == "xhigh") {
+            params.extra_context["reasoning_effort"] = "max";
+        }
+    }
+
     // Qwen4 spells its highest effort "xhigh" and has no medium level.
     // Leave medium at the template's default high with the server's medium budget.
     if (src.find("'Reasoning effort is set to ' + effort") != std::string::npos &&

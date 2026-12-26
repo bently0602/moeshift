@@ -276,6 +276,10 @@ void validate_config(const json & config, const std::filesystem::path & base, st
             const auto n = scalar(env.at("GGML_METAL_N_CB"));
             require(n.size() == 1 && n[0] >= '1' && n[0] <= '8', "GGML_METAL_N_CB must be 1-8");
         }
+        if (args.contains("fit")) {
+            const auto fit = scalar(args.at("fit"));
+            require(fit == "on" || fit == "off", "fit must be on or off");
+        }
         if (args.contains("hc-type")) {
             const auto type = scalar(args.at("hc-type"));
             require(type == "bf16" || type == "q8_0", "hc-type must be bf16 or q8_0");

@@ -28,8 +28,9 @@ Tested models and quantizations are listed below.
 | Qwen4-35B-A3B | `qwen4exp` | UD Q6_K XL (app default), UD Q4_K XL and UD Q8_K XL ([measurements](MACM5MAX36GB.md#qwen4-35b-a3b-uncommitted)) |
 | Inkling 2 Mini (26B) | `inkling2_loop` | ISTA-DASLab GSQ-RCO IQ3_S ([measurements](MACM5MAX36GB.md#inkling-2-mini-backport-uncommitted)) |
 | Qwen4-35B-A3B Unbound 1.4 (nokeep fine-tune) | `qwen4exp` | Q6_K ([measurements](MACM5MAX36GB.md#qwen4-unbound-14-q6_k-against-ud-q6_k_xl-uncommitted)) |
+| NemoChonk Nano 95B A7B Preview (text) | `nemochonk` | ISTA-DASLab GSQ-RCO IQ3_S ([setup](configs/README.md)) |
 
-All five use the shared SSD expert runtime on Apple Silicon and have a profile in the
+These models use the shared SSD expert runtime on Apple Silicon and have a profile in the
 [standard configuration](configs/moeshift.json); each has a [Mac app](apps/README.md). See
 [supported architectures](docs/architecture.md#supported-llm-architectures).
 
@@ -92,8 +93,7 @@ The first launch opens the setup wizard. You just choose the model: it will down
 
 ### Or build the Mac apps
 
-`apps/build.sh` builds two apps from this repository, one for Flash Next and one for Qwen3.6 35B
-A3B. Each downloads and prepares its model, keeps only what the engine reads (29 GB less for
+`apps/build.sh` builds the eight Mac apps, including MoEShift NemoChonk. Each downloads and prepares its model, keeps only what the engine reads (29 GB less for
 Qwen3.6, 43 GB less for Flash Next than the GGUF plus experts), and starts the engine with the
 tuned settings, optionally shared on the local network with an API key. See [apps](apps/README.md).
 

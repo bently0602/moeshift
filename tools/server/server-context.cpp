@@ -39,6 +39,15 @@ using json = nlohmann::ordered_json;
 
 constexpr int HTTP_POLLING_SECONDS = 1;
 
+// NemoChonk's indexer scores every new row against the cached keys. Reduce
+// the row count as the prefix grows, including tokens reused from a checkpoint.
+static constexpr int32_t nemochonk_prefill_limit(int32_t prefix, int32_t n_batch) {
+    const int32_t limit = prefix < 16 * 1024 ? 4096 :
+                          prefix < 48 * 1024 ? 2048 :
+                          prefix < 96 * 1024 ? 1024 : 512;
+    return std::min(n_batch, limit);
+}
+
 // ── 投机受理探针（诊断，默认关闭）────────────────────────────────────────────
 //
 // LLAMA_SPEC_PROBE=1 时，每轮投机采样打一行 `[spec] draft=<草稿数> acc=<受理数>`。
@@ -725,6 +734,7 @@ private:
     // if swa_full is enabled, this is set to 0 to simulate a non-SWA model
     int32_t n_swa;
     bool inkling_expert_streaming = false;
+    bool nemochonk = false;
 
     // slots / clients
     std::vector<server_slot> slots;
@@ -947,10 +957,10 @@ private:
             return false;
         }
 
-        char architecture[32];
-        inkling_expert_streaming = !params_base.moe_experts.empty() &&
-            llama_model_meta_val_str(model_tgt, "general.architecture", architecture, sizeof(architecture)) > 0 &&
-            std::string(architecture) == "inkling2_loop";
+        char architecture[32] = {};
+        llama_model_meta_val_str(model_tgt, "general.architecture", architecture, sizeof(architecture));
+        inkling_expert_streaming = !params_base.moe_experts.empty() && std::string(architecture) == "inkling2_loop";
+        nemochonk = std::string(architecture) == "nemochonk";
 
         vocab = llama_model_get_vocab(model_tgt);
 
@@ -2176,6 +2186,9 @@ private:
 
         cur.update_tgt(ctx_tgt,       slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         cur.update_dft(ctx_dft.get(), slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        if (nemochonk) {
+            common_speculative_save_mtp(spec.get(), slot.id, cur);
+        }
 
         SLT_INF(slot,
                 "created context checkpoint %d of %d (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
@@ -3120,6 +3133,9 @@ private:
                                         // restore the context checkpoint
                                         it->load_tgt(ctx_tgt,       slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                                         it->load_dft(ctx_dft.get(), slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                                        if (nemochonk) {
+                                            common_speculative_load_mtp(spec.get(), slot.id, *it);
+                                        }
 
                                         pos_next = std::min(pos_next, std::max(it->pos_min + 1, it->pos_max));
                                         n_past   = std::min(slot.prompt.tokens.size_up_to_pos(pos_next), (size_t) it->n_tokens);
@@ -3317,8 +3333,12 @@ private:
                         continue;
                     }
 
-                    // add prompt tokens for processing in the current batch
-                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.n_tokens < n_batch) {
+                    // Only limit prompt collection. Keep the original batch size for
+                    // checkpoint placement and speculative verification.
+                    const int32_t prefill_limit = nemochonk
+                        ? nemochonk_prefill_limit(slot.prompt.n_tokens(), n_batch)
+                        : n_batch;
+                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.n_tokens < prefill_limit) {
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                         if (cur_tok == LLAMA_TOKEN_NULL) {

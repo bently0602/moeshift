@@ -1,7 +1,7 @@
 # MoEShift apps
 
-Seven small Mac apps, one per model. Each downloads and prepares its model, then starts and stops
-the engine with the settings measured on a Mac Studio with M5 Max and 36 GB
+Eight small Mac apps, one per model. Each downloads and prepares its model, then starts and stops
+the engine with a profile for a Mac Studio with M5 Max and 36 GB
 ([measurements](../MACM5MAX36GB.md)):
 
 | App | Model | Download | Kept on disk | Default port |
@@ -13,6 +13,18 @@ the engine with the settings measured on a Mac Studio with M5 Max and 36 GB
 | MoEShift Qwen4 | Qwen4-35B-A3B, unsloth UD-Q6_K_XL by default, with ISTA-DASLab's BF16 n-gram table | 71.4 GB | 71.4 GB | 8084 |
 | MoEShift Inkling Unbound | Inkling 2 Mini Unbound v3.1 (nokeep), Q4_K_M, with Inkling's DSpark draft model | 18.2 GB | 18.2 GB | 8085 |
 | MoEShift Qwen4 Unbound | Qwen4-35B-A3B Unbound 1.4 (nokeep), Q6_K, with ISTA-DASLab's BF16 n-gram table | 72.5 GB | 72.5 GB | 8086 |
+| MoEShift NemoChonk | NemoChonk Nano 95B A7B Preview, ISTA-DASLab GSQ-RCO IQ3_S | 41.8 GB | 41.8 GB | 8087 |
+
+NemoChonk uses the embedded chat template and sampling defaults. **Thinking** defaults
+to **High**. Choose **Low** for the previous 1,024-token thinking budget.
+The app pins the
+[IQ3_S release](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF/tree/e91443894077fb5c48c426c242fe05e277bf9137).
+Use the model ID `nemochonk-nano-95b-a7b-preview-gsq-rco-iq3-s`. Image input is unavailable.
+The app uses the [Q6_K MTP head](../docs/les/speculative-decoding.md#nemochonk-nano-standalone-mtp)
+and keeps the prompt cache enabled. [Adaptive prefill](../docs/les/adaptive-prefill.md#nemochonk-prompt-batches)
+starts at up to 4,096 tokens per batch and reduces the limit as the context grows.
+Existing installations missing the head start serially
+while the app downloads it. Restart the engine after the download to enable MTP.
 
 Qwen4 starts with **Q6** selected. Choose Q4, Q6, or Q8 under **Quantization** while the
 engine is stopped or during setup. The app remembers the choice, finds existing prepared files
@@ -108,12 +120,12 @@ needed. From the repository root:
 apps/build.sh
 ```
 
-This builds the engine (`scripts/build-moeshift.sh`), then the five apps into `build/apps/`. Each app
+This builds the engine (`scripts/build-moeshift.sh`), then the eight apps into `build/apps/`. Each app
 bundle contains the `moeshift` binary and a copy of [configs/moeshift.json](../configs/moeshift.json),
 the tuned profiles. The engine is built for the Mac that builds it (`GGML_NATIVE`), and the apps
 are signed ad hoc, for that Mac only. Open them from `build/apps/` or copy them to `/Applications`.
 `apps/build.sh --skip-engine` reuses an existing `build/bin/moeshift`. `apps/build.sh --install`
-also replaces the five apps in `/Applications` with the new builds; it installs nothing if any of
+also replaces the eight apps in `/Applications` with the new builds; it installs nothing if any of
 them, or its engine, is running from there, so quit them first. Settings and model files are kept:
 they live outside the app bundles.
 
@@ -194,7 +206,7 @@ GGUF, run setup from it and delete the original shards once the stripped GGUF is
   Medium (4,096) or High (no limit). The default is Medium for Flash Next, which gave the unlimited
   output on all 16 measured problems while capping runaway thinking
   ([measurements](../MACM5MAX36GB.md#reasoning-effort)), Medium for Flash Next Coder too (not
-  measured on it), and High for A3B. A client that sends its own reasoning effort
+  measured on it), and High for A3B and NemoChonk. A client that sends its own reasoning effort
   (`reasoning_effort`, Responses `reasoning.effort`, Anthropic `thinking` or `output_config.effort`)
   or thinking budget overrides it. Change it while the engine is stopped.
 - **Thinking limits** sets the tokens that Low, Medium and High stand for (64–131,072 tokens; by

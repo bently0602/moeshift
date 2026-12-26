@@ -102,13 +102,13 @@ llama_context::llama_context(
 
     cparams.ctx_type          = params.ctx_type;
 
-    if (model.arch == LLM_ARCH_DFLASH) {
-        if (model.tok_embd == nullptr || model.output == nullptr) {
-            if (params.ctx_other == nullptr) {
-                throw std::runtime_error(model.arch_name() + " requires ctx_other to be set (this warning is normal during memory fitting)");
-            }
-            cparams.ctx_other = params.ctx_other;
+    // NemoChonk checks the target layout even when its head owns both vocabulary matrices.
+    if ((model.arch == LLM_ARCH_DFLASH && (!model.tok_embd || !model.output)) ||
+            (model.arch == LLM_ARCH_NEMOCHONK && model.hparams.nextn_predict_layers)) {
+        if (params.ctx_other == nullptr) {
+            throw std::runtime_error(model.arch_name() + " requires ctx_other to be set (this warning is normal during memory fitting)");
         }
+        cparams.ctx_other = params.ctx_other;
     }
 
     // Initialize backend samplers here so they are part of the sampling graph
@@ -524,7 +524,8 @@ void llama_context::sched_reserve() {
     if (cparams.auto_fgdn) {
         LLAMA_LOG_INFO("%s: resolving fused Gated Delta Net support:\n", __func__);
 
-        if (cparams.fused_gdn_ar) {
+        // NemoChonk runs three delta updates even for one token.
+        if (cparams.fused_gdn_ar && !model.hparams.ssm_householder_count) {
             auto * gf = graph_reserve(1, n_seqs, n_outputs, mctx.get(), true);
             if (!gf) {
                 throw std::runtime_error("failed to reserve graph for fused Gated Delta Net check (autoregressive)");
@@ -2525,13 +2526,15 @@ void llama_context::output_reorder() {
 //
 
 uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
-    if (model.arch == LLM_ARCH_INKLING2_LOOP) {
+    if (model.arch == LLM_ARCH_INKLING2_LOOP || model.arch == LLM_ARCH_NEMOCHONK) {
         return std::max<uint32_t>(1024u, 32u * model.n_tensors());
     }
     if (model.arch == LLM_ARCH_QWEN3NEXT || model.arch == LLM_ARCH_KIMI_LINEAR || model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN4EXP) {
         return std::max<uint32_t>(n_tokens * 40, 32u * model.n_tensors());
     }
-    uint32_t res = std::max<uint32_t>(1024u, 8u*model.n_tensors());
+    // Each DFlash2 dynamic convolution expands its taps into separate graph nodes.
+    const uint32_t base = model.arch == LLM_ARCH_DFLASH && model.dflash_selector_hidden ? 4096u : 1024u;
+    uint32_t res = std::max<uint32_t>(base, 8u*model.n_tensors());
     for (const auto & lora : model.loras) {
         res += lora->get_n_nodes();
     }
@@ -3712,6 +3715,7 @@ llama_context_params llama_context_default_params() {
         /*.kv_unified                  =*/ false,
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
+        /*.ctx_other                   =*/ nullptr,
     };
 
     return result;

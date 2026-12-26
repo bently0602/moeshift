@@ -2319,7 +2319,7 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
     int n_fuse = 1;
     ggml_metal_buffer_id bid_state = ggml_metal_get_buffer_id(op);
     bid_state.offs += attn_bytes;
-    if (ctx->use_fusion && op->src[5]->ne[1] == 1 && idx + 1 < ctx->n_nodes()) {
+    if (ctx->use_fusion && op->op_params[0] <= 1 && op->src[5]->ne[1] == 1 && idx + 1 < ctx->n_nodes()) {
         const ggml_tensor * cpy  = ctx->node(idx + 1);
         const ggml_tensor * view = cpy->src[0];
         if (cpy->op == GGML_OP_CPY && view && view->op == GGML_OP_VIEW && view->view_src == op &&

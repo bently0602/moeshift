@@ -112,6 +112,7 @@ longer proposals up to the checkpoint's seven-token maximum.
 | Qwen 3.8 Flash Next | Several MTP drafter GGUFs | MTP | No. The fork removed MTP execution in 647d8a9 and restored it only for a prediction block appended to the target GGUF (Qwen4); separate MTP drafter files are not loaded. |
 | Flash Next Coder | None made for it | — | The Flash Next DSpark draft was tried on it (above). |
 | Inkling 2 Mini | `dspark-Inkling-2-Mini-Q8_0.gguf` (404 MB) and BF16 in `ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF`; `Ninnix96/Inkling-2-Mini-DSpark-GGUF` has the same layout | ISTA's DSpark variant (above): 3 layers, block 8 | **Yes, in the Inkling profile** (Q8_0), ported from llama.cpp b12720 (greedy drafting). |
+| NemoChonk Nano 95B A7B Preview | [TensorFold](les/speculative-decoding.md#nemochonk-nano-tensorfold-dflash2) | DFlash2, five post-block readouts | Tested with a separate router profile. |
 | Inkling 2 Mini | `incoai/Inkling-2-Mini-DFlash2` (and its GGUF repos) | DFlash2 | Untested. |
 
 ## Results on Qwen3.6 (2026-11-28)

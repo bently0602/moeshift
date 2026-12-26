@@ -76,9 +76,16 @@ PRESETS = (
            draft=Draft("Anbeeld/Qwen3.6-35B-A3B-DSpark-GGUF", "c906bddc2f2177c7881fe1bdd0d8db77cb5cd1a7",
                        "Qwen3.6-35B-A3B-DSpark-Q4_K_M.gguf", 569_584_128,
                        "16b60f4f9070f6bcee55c1f74db8abfd622374298fa8f01d4f5469559bcf3fa8")),
+    Preset("nemochonk-nano-95b-a7b-preview-gsq-rco-iq3-s", "IQ3_S",
+           "ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF", "nemochonk",
+           (("NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf", 39_965_122_144),), 35_609_640_960, 78,
+           revision="e91443894077fb5c48c426c242fe05e277bf9137",
+           draft=Draft("agentionai/NemoChonk-Nano-95B-A7B-Preview-Gyro-GGUF", "5eb066b1af7d2dcd2c94064b6dd99bf721649419",
+                       "mtp-Nano-95B-A7B-Q6_K.gguf", 1_800_448_864,
+                       "e62d1b55235da4b624439e9e74149d8fd65b2396b64c583a3e192eba49bfdffd")),
 )
 
-# A profile whose draft model is missing falls back to drafting from repeated text alone, the
+# A DSpark profile whose draft model is missing falls back to drafting from repeated text alone, the
 # settings measured before the draft (MACM5MAX36GB.md, DSpark drafting for Qwen3.6 and for Inkling).
 NO_DRAFT = {"args": {"spec-type": "ngram-simple", "spec-draft-n-max": 1, "spec-draft-model": None,
                      "spec-draft-p-min": None},
@@ -438,15 +445,22 @@ def fetch_draft(preset, folder, online):
         direct_download(f"https://huggingface.co/{draft.repo}/resolve/{draft.revision}/{draft.file}?download=true",
                         target, draft.size, check)
     except (ValueError, OSError, HTTPException) as exc:
-        print(f"Could not download the draft model ({exc}); drafting from repeated text only.")
+        fallback = "serial decoding" if preset.arch == "nemochonk" else "drafting from repeated text only"
+        print(f"Could not download the draft model ({exc}); {fallback}.")
         return None
     return target
 
 
 def apply_draft(profile, draft_path):
-    """Point the profile at its draft model, or fall back to n-gram drafting without one."""
+    """Point the profile at its draft model, or use its offline fallback."""
     if draft_path is not None:
         profile["args"]["spec-draft-model"] = str(draft_path)
+        return
+    if profile["args"].get("spec-type") == "draft-mtp":
+        profile["args"]["spec-type"] = "none"
+        for key in ("fit", "spec-draft-model", "spec-draft-n-max", "spec-draft-p-min"):
+            profile["args"].pop(key, None)
+        profile["env"].update(LLAMA_MOE_DECODE_ROWS=1, LLAMA_MOE_DECODE_WINDOW=12)
         return
     for section, values in NO_DRAFT.items():
         for key, value in values.items():

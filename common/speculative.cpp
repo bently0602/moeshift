@@ -2526,6 +2526,35 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
     }
 }
 
+void common_speculative_save_mtp(const common_speculative * spec, llama_seq_id seq_id, common_prompt_checkpoint & checkpoint) {
+    checkpoint.mtp_pending_h.clear();
+    if (!spec) {
+        return;
+    }
+    for (const auto & impl : spec->impls) {
+        if (impl->type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP) {
+            const auto & mtp = static_cast<const common_speculative_impl_draft_mtp &>(*impl);
+            checkpoint.mtp_pending_h = mtp.pending_h.at(seq_id);
+            return;
+        }
+    }
+}
+
+void common_speculative_load_mtp(common_speculative * spec, llama_seq_id seq_id, const common_prompt_checkpoint & checkpoint) {
+    if (!spec || checkpoint.mtp_pending_h.empty()) {
+        return;
+    }
+    for (auto & impl : spec->impls) {
+        if (impl->type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP) {
+            auto & mtp = static_cast<common_speculative_impl_draft_mtp &>(*impl);
+            auto & row = mtp.pending_h.at(seq_id);
+            GGML_ASSERT(row.size() == checkpoint.mtp_pending_h.size());
+            row = checkpoint.mtp_pending_h;
+            return;
+        }
+    }
+}
+
 bool common_speculative_process(common_speculative * spec, const llama_batch & batch) {
     bool result = true;
 

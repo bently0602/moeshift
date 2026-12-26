@@ -206,6 +206,28 @@ public struct ModelSpec: Sendable {
                             size: 569_584_128,
                             sha256: "16b60f4f9070f6bcee55c1f74db8abfd622374298fa8f01d4f5469559bcf3fa8")))
 
+    public static let nemoChonk = ModelSpec(
+        alias: "nemochonk-nano-95b-a7b-preview-gsq-rco-iq3-s",
+        displayName: "NemoChonk Nano 95B A7B Preview",
+        repo: "ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF",
+        files: [
+            ModelFile(remotePath: "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf",
+                      size: 39_965_122_144,
+                      sha256: "39f1a2f2c07d827973a198e65a7ede995d5e137cf6562e0012c11c0c21276409"),
+        ],
+        expertBytes: 35_609_640_960,
+        strippedName: "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S-les.gguf",
+        defaultPort: 8087,
+        tagline: "GSQ-RCO IQ3_S · Text only",
+        defaultReasoningEffort: "high",
+        revision: "e91443894077fb5c48c426c242fe05e277bf9137",
+        draft: PinnedFile(
+            repo: "agentionai/NemoChonk-Nano-95B-A7B-Preview-Gyro-GGUF",
+            revision: "5eb066b1af7d2dcd2c94064b6dd99bf721649419",
+            file: ModelFile(remotePath: "mtp-Nano-95B-A7B-Q6_K.gguf",
+                            size: 1_800_448_864,
+                            sha256: "e62d1b55235da4b624439e9e74149d8fd65b2396b64c583a3e192eba49bfdffd")))
+
     /// Inkling 2 Mini, a looped MoE: the middle 12 of its 24 layers run three times, 128 experts per
     /// layer. Its template has no thinking switch, only an effort level (0.0 for none), so thinking
     /// is capped by budget like the other models'.

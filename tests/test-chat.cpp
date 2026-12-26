@@ -5443,6 +5443,28 @@ static void test_template_generation_prompt() {
     };
 
     {
+        auto tmpls = common_chat_templates_init(nullptr,
+            "{# [SYSTEM_PROMPT] [TOOL_CALLS] [ARGS] #}"
+            "{% set effort = reasoning_effort | default('high', true) %}"
+            "{% if effort not in ['low', 'high', 'max'] %}"
+            "{{ raise_exception('reasoning_effort must be low, high or max') }}{% endif %}"
+            "[MODEL_SETTINGS]{{ effort }}[/MODEL_SETTINGS][INST]{{ messages[0].content }}[/INST]");
+        common_chat_templates_inputs inputs;
+        inputs.messages = basic().messages;
+        for (const auto & [effort, level] : std::vector<std::pair<std::string, std::string>>{
+                {"low", "low"}, {"medium", "high"}, {"high", "high"},
+                {"xhigh", "max"}, {"max", "max"}, {"none", "low"}}) {
+            inputs.reasoning_effort = effort;
+            int budget = 0;
+            GGML_ASSERT(common_chat_reasoning_effort(effort, inputs.enable_thinking, budget));
+            assert_contains(common_chat_templates_apply(tmpls.get(), inputs).prompt,
+                            "[MODEL_SETTINGS]" + level + "[/MODEL_SETTINGS]");
+        }
+        inputs.chat_template_kwargs["reasoning_effort"] = R"("max")";
+        assert_contains(common_chat_templates_apply(tmpls.get(), inputs).prompt, "[MODEL_SETTINGS]max[/MODEL_SETTINGS]");
+    }
+
+    {
         auto tmpls = read_templates("models/templates/Qwen4-35B-A3B.jinja");
         for (const auto & [effort, level, expected_budget] : std::vector<std::tuple<std::string, std::string, int>>{
                 {"low", "low", 1024}, {"medium", "high", 4096}, {"high", "high", -1},

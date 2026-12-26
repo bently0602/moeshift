@@ -1,6 +1,6 @@
 # MoEShift configuration
 
-The [standard template](moeshift.json) includes the seven tested model profiles:
+The [standard template](moeshift.json) includes eight model profiles:
 
 | Model ID and alias | Prefill slots | Protected slots per layer or visit |
 |---|---:|---:|
@@ -11,6 +11,30 @@ The [standard template](moeshift.json) includes the seven tested model profiles:
 | `inkling-2-mini-rco-gsq-iq3-s` | 128 | 9 |
 | `inkling-2-mini-unbound-v3.1-q4-k-m` | 128 | 9 |
 | `qwen4-35b-a3b-unbound-v1.4-q6-k` | 512 | 0 |
+| `nemochonk-nano-95b-a7b-preview-gsq-rco-iq3-s` | 512 | 0 |
+
+The [NemoChonk Nano 95B A7B Preview IQ3_S GGUF](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF/resolve/e91443894077fb5c48c426c242fe05e277bf9137/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf?download=true)
+is a single 40.0 GB download. The app and wizard also fetch a 1.8 GB Q6_K MTP head.
+Allow about 82 GB during preparation. Keep the stripped GGUF, experts and head
+together in the model folder (41.8 GB total). The text-only profile uses
+[adaptive prefill](../docs/les/adaptive-prefill.md#nemochonk-prompt-batches)
+with a 4,096-token maximum, a shared bank of 512 expert slots and F16 keys
+and values. Each routed layer has 22 decode slots plus 8 for
+lookahead. The worker preloads up to 8 predicted experts for the next routed layer,
+even when blocks without experts intervene. The [cache sweep](../MACM5MAX36GB.md#nemochonk-expert-cache-tuning)
+kept protected slots at zero. Four protected slots added about 265 MiB for a 0.7% decode
+gain in the repeat test.
+The [MTP profile](../docs/les/speculative-decoding.md#nemochonk-nano-standalone-mtp)
+uses up to two proposals with a 0.6 confidence threshold and a 1024 MiB prompt cache.
+Staged prefill stays off. If the head is missing, the app and wizard use serial decoding
+with 12 slots plus 8 for lookahead. See the [internal SSD measurements](../MACM5MAX36GB.md#nemochonk-expert-lookahead-on-the-internal-ssd).
+
+The embedded template accepts low, high and max reasoning effort. The profile defaults to
+high with no separate thinking limit. Sampling comes from the [GGUF defaults](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF#chat-template-and-reasoning-effort)
+(temperature 1.0, top-p 1.0, min-p 0.005, top-k disabled). Set `reasoning_effort` to
+`low` in a chat request for the previous 1,024-token thinking budget. Medium uses high with
+the medium token budget, and xhigh uses max. Off and minimal request low, so the model
+can still produce reasoning tokens.
 
 The Inkling 2 Mini profile keeps the settings upstream tuned for it (3,072-token prefill batches,
 prefetch depth 3), with 9 protected slots instead of 6 (so the narrowest window holds a 3-row

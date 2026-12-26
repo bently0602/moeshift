@@ -14,9 +14,37 @@ configuration contains a profile for each tested model.
 | `qwen4exp` | Qwen 3.8 Flash Next, Qwen4-35B-A3B | Hybrid attention, hyper-connections, sparse-attention indexer and optional PLE |
 | `qwen35moe` | Qwen3.6-35B-A3B | Hybrid attention with standard residual connections and RMS normalization |
 | `inkling2_loop` | Inkling 2 Mini | Block attention residuals, relative-position attention, short convolutions and a three-pass loop |
+| `nemochonk` | NemoChonk Nano 95B A7B Preview | Three residual streams, recurrent delta updates, indexed multi-query attention and latent MoE |
 
-The three architectures share expert loading, mixed-quantization prefill banks, adaptive phase
-changes, protected decode caching and Metal resident/missing execution.
+The architectures share expert loading, mixed-quantization prefill banks and adaptive phase
+changes. NemoChonk streams pairs of up and down projections at 28 nonconsecutive layers.
+Each token selects 10 of 512 experts using scores from the 3,072-wide shortcut. The experts
+operate on a 768-wide projection with capped squared ReLU. Decode windows use the original
+block numbers so layers without experts leave gaps. Qwen and Inkling split Metal execution
+between resident and missing experts. NemoChonk uses this split only for multi-row
+verification, where more expert reads can overlap with GPU work.
+
+During single-token decode, NemoChonk can estimate the next layer’s expert choices from
+the three streams after attention, before the current feed-forward update. It applies the
+next shortcut projection, normalization, router and selection bias. The resulting IDs are
+read hints only. The next layer still computes the actual top 10 and weights from the
+updated streams. For NemoChonk, `lookahead_target` skips blocks without expert slots
+and stops at the last routed layer. The graph uses the destination layer’s shortcut and
+router. The worker uses the same layer for cache protection, demand scheduling, prefetch
+and diagnostic records. Qwen and Inkling still target the immediately following block.
+
+The NemoChonk graph adapts [llama.cpp #35028](https://github.com/ggml-org/llama.cpp/commit/80ca635e13fe0baadbb82861e5937b0400ce7ba2)
+under the repository's MIT license. Each recurrent layer applies three delta updates per
+token. The eight attention layers cache one indexer key per token and select up to 2,048 keys
+with a causal mask. The tokenizer uses Tekken with right-aligned groups of three digits.
+
+The optional [NemoChonk MTP graph](les/speculative-decoding.md#nemochonk-nano-standalone-mtp)
+adapts [llama.cpp #35052](https://github.com/ggml-org/llama.cpp/pull/35052) under the same
+MIT license. The separate GGUF holds one indexed attention and MoE block. It uses the
+normalized target readout and the next token embedding. Its own expert weights stay
+resident. For rollback the delta kernel produces three updates per token and the graph
+saves the state after each complete token.
+
 The Qwen3.6 and Qwen4 target graphs exclude appended MTP blocks from main-model expert scheduling.
 With `draft-mtp`, Qwen4 loads block 40 and gives it a separate attention and indexer cache. Its
 experts stay resident while the first 40 blocks continue to stream experts through LES. The head
@@ -158,7 +186,7 @@ from replacement while it is needed.
 
 ### Resident/missing overlap
 
-The optimized single-token decode graph separates selected experts into
+The optimized decode graph separates selected experts into
 resident and missing work. It requires Metal placement and a supported expert
 operation layout; other graph shapes use the ordinary expert execution path.
 

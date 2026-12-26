@@ -12,6 +12,9 @@ public:
     ~llama_moe_slot_runtime();
 
     bool uses_layer(int layer) const;
+    // Same destination for the router hint, eviction protection and asynchronous reads.
+    // Returns -1 at the end of the routed layers.
+    int lookahead_target(int layer) const;
     bool lookahead_prefetch_enabled() const;
     int  lookahead_prefetch_depth() const;
     // Late prefetch (LLAMA_MOE_LATE_PREFETCH): guesses per layer made from the previous layer's

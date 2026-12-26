@@ -6755,3 +6755,944 @@ under `q6/`) and `/Volumes/Data/moeshift-scratch/ab-coder-ink/out-qwen4-unbound6
   through the router with a 131,072 limit, see [L4](#a-128k-context-limit-l4)).
 - Output agreement between the two settings.
 - The Homebrew build (the source build at the same commit was used).
+
+## NemoChonk Nano 95B A7B Preview IQ3_S (2026-12-25)
+
+The [pinned ISTA-DASLab GGUF](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF/tree/e91443894077fb5c48c426c242fe05e277bf9137)
+matched its published SHA-256. The native tools extracted and byte-verified 56 expert tensors
+(35.61 GB) and kept 992 tensors in the verified 4.36 GB GGUF. Both were on `/Volumes/Data`.
+
+The worker ran at temperature 0, seed 1, low effort, F16 KV and 131,072 configured context.
+For a 2,215-token chat prompt ("The code is BLUE. " followed by "Test sentence. " 730 times
+and "What was the code?"), both runs answered "The code was **BLUE**." This exercises the
+indexer beyond its 2,048-key threshold. One run per setting, 128 first, with different
+preceding prompts and no control for the OS file cache, so treat these as smoke tests.
+
+| Prefill batch | Prompt time | Generation time (66 tokens) |
+|---:|---:|---:|
+| 128 | 143.14 s | 7.68 s |
+| 512 | 63.20 s | 11.12 s |
+
+The profile uses 512 to reduce repeated reads. At low effort the model also answered Paris
+for the French capital and wrote a working Python sum-of-squares function. Medium effort
+hit the coding request's 192-token cap before the answer. The low-effort retry allowed 512
+tokens and finished in 192. No full-context, sustained throughput or peak memory test.
+
+Inkling IQ3_S and Flash Next Coder IQ1_M matched the previous binary on the capital and
+Python prompts (greedy, seed 1, 64-token limit, comparing assistant messages including
+reasoning). The Flash Next and Qwen3.6 files were unavailable for that comparison.
+
+### NemoChonk expert lookahead on the internal SSD
+
+After moving both prepared files to `~/.moeshift/models`, I tested five requests per
+fresh worker with the settings above and prompt caching disabled. The first two requests
+asked for a Python sum-of-squares function, followed by binary search, a refrigerator
+explanation and merging intervals. Rates are arithmetic means of the five reported
+decode rates. The OS file cache was not flushed.
+
+| 100-token limit, diagnostics on | Mean tokens/s |
+|---|---:|
+| Previous build, 12 slots | 26.02 |
+| 12 slots plus 8 for predicted experts | 29.54 |
+| Previous build, 20 slots without prediction | 25.34 |
+| Experimental exact routing before attention, 12 slots | 26.43 |
+
+All five greedy assistant messages including reasoning matched the previous build across
+settings. The window counters recorded 30,602 uses for 40,861 published preloads (74.9%).
+This measures use of prefetched entries, not physical SSD traffic. The exact routing
+experiment was dropped.
+
+With diagnostics off, a 256-token limit and the order reversed, the depth-8 build
+averaged 30.15 tokens/s versus 25.07 for the previous 12-slot build (+20.3%).
+All five message hashes matched again. This is a short-prompt comparison on one Mac.
+Long-context decode and other lookahead depths were not tested.
+
+### NemoChonk resident and missing experts
+
+With depth 8 enabled, I tried running the shared feed-forward network and the resident
+experts while the missing experts loaded. The Metal graph split the up and down projections
+into two phases, each with capped squared ReLU. It combined the two outputs in the original
+expert order before weighting and summing. A separate control ran only the shared network
+during the reads.
+
+Same prompts and settings as the internal SSD comparison above, diagnostics off. Each
+number is the mean of the per-request decode rates in tokens/s. Each build used a fresh
+worker. The 256-token round ran the split build first. The other rounds ran the previous
+build first.
+
+| Token limit | Requests | Lookahead alone | Shared work during reads | Shared and resident work during reads |
+|---:|---:|---:|---:|---:|
+| 100 | 5 | 30.58 | 30.24 | 30.60 |
+| 256 | 5 | 29.81 | — | 30.36 |
+| 192, no repeated prompt | 4 | 29.41 | — | 29.63 |
+
+All 14 split responses matched the corresponding lookahead responses, including reasoning.
+The shared-only control also matched. The split gained 0.03 to 0.55 tokens/s across the
+three rounds before rounding, with some individual prompts slower. On the four distinct
+prompts the mean gain was 0.8%. These short runs leave too much uncertainty to justify
+enabling the extra dispatches. The app keeps depth-8 lookahead alone.
+
+### NemoChonk lookahead across gaps
+
+I compared the previous build, which predicted only for adjacent routed blocks, with
+a build that targets the next routed block even across gaps. Each setting used a fresh
+worker on the internal SSD, temperature 0, seed 1, low effort, no prompt caching and
+12 base decode slots. Prediction depth and the read limit were equal. Each extra unit
+of depth also adds one slot per routed layer.
+
+The four distinct prompts above ran with an 80-token limit and diagnostics enabled.
+The previous build ran depths 8, 6, 10, 12, then the new build ran them in reverse.
+Rates are means of the four decode rates. Misses and read volumes are averages over
+316 decode steps per setting. Read volumes include demand and background reads served
+by the OS file cache. Physical SSD traffic was not measured.
+
+| Depth | Adjacent tokens/s | Across gaps tokens/s | Adjacent misses/token | Across gaps misses/token | Adjacent MiB/token | Across gaps MiB/token |
+|---:|---:|---:|---:|---:|---:|---:|
+| 6 | 29.15 | 30.58 | 120.8 | 106.2 | 436 | 451 |
+| 8 | 29.34 | 31.07 | 109.6 | 92.2 | 455 | 475 |
+| 10 | 29.79 | 30.99 | 103.6 | 87.2 | 479 | 509 |
+| 12 | 29.47 | 30.52 | 103.0 | 89.6 | 507 | 545 |
+
+All greedy messages including reasoning matched across all eight settings.
+At depth 8, the share of published preloads used rose from 73.3% to 75.7%.
+
+With diagnostics off and a 160-token limit, I added a fifth prompt asking for a
+review of a Python binary search implementation. In run order, across gaps at depth 10
+averaged 31.91 tokens/s, the previous depth-8 build averaged 29.71, and across gaps at
+depth 8 averaged 31.61 (+6.4%). All five messages matched across builds. The profile
+keeps depth 8 because depth 10 traded places with it between runs, used about 133 MiB
+more active expert memory and read more data. The OS cache was not flushed. These
+short-prompt tests do not establish long-context performance.
+
+Inkling and Flash Next Coder matched the previous build on two greedy prompts each
+(capital and Python, 64-token limit). Both ran faster in the second run with the new
+build, but the external-drive cache was uncontrolled. Flash Next and Qwen3.6 weights
+were unavailable. The NemoChonk app self-test, architecture check, active-range test
+and protected-cache test passed.
+
+### NemoChonk expert cache tuning
+
+On the internal SSD, I held cross-gap prediction and the read limit at 8. The baseline
+uses 12 base slots plus those 8 lookahead slots at each of 28 routed layers. I compared
+adding ordinary slots to the base window against keeping the window at 12 and adding
+the same number of protected slots. The protected policy scores actual requests with
+a 32-step half-life. The diagnostic now reports the configured recent slot count
+(20 here). It previously printed 15 regardless of depth.
+
+Each setting ran in a fresh worker with diagnostics on, the four distinct prompts
+from the lookahead sweep and an 80-token limit. Rates are arithmetic means of the
+four decode rates. Misses and requested MiB per token are means over 316 decode steps.
+Requested bytes include prefetch and reads served from memory. Active expert memory
+is the Metal allocation in decode, rounded to MiB. It excludes the rest of the worker.
+
+| Extra slots per layer | Active expert MiB | Ordinary tokens/s | Protected tokens/s | Ordinary misses/token | Protected misses/token | Ordinary MiB/token | Protected MiB/token |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 0, first run | 1,327 | 30.67 | — | 94.0 | — | 478 | — |
+| 2 | 1,460 | 32.50 | 32.60 | 86.2 | 84.8 | 455 | 446 |
+| 4 | 1,592 | 32.58 | 32.62 | 83.3 | 81.2 | 440 | 428 |
+| 6 | 1,725 | 32.37 | 32.58 | 81.7 | 78.8 | 427 | 413 |
+| 8 | 1,858 | 32.43 | 32.39 | 79.5 | 76.4 | 415 | 400 |
+| 0, repeat | 1,327 | 32.50 | — | 89.5 | — | 473 | — |
+
+Run order was baseline, protected 4, ordinary 4, ordinary 8, protected 8, ordinary 2,
+protected 2, protected 6, ordinary 6, baseline. The OS file cache was not flushed.
+The first request ran at 23.31 tokens/s versus 30.91 on repeat. All 40 greedy
+assistant messages including reasoning matched their corresponding baseline.
+
+With diagnostics off, each worker ran the same five prompts as the depth confirmation,
+now capped at 192 tokens. The baseline used the previous binary. The other runs used
+the build with the corrected diagnostic. The table gives run order, mean decode rate,
+the largest process footprint sampled after a response, and the change in macOS
+`ri_diskio_bytesread` from worker readiness through the last response, including prompt
+processing. This excludes model loading. A process footprint sample can miss transient
+peaks. Disk reads depend on the OS file cache.
+
+| Setting | Tokens/s | Sampled footprint MiB | Worker disk reads GiB |
+|---|---:|---:|---:|
+| 4 protected, after log check | 34.13 | 6,533 | 51.18 |
+| Baseline | 33.08 | 6,267 | 57.99 |
+| 8 protected | 33.30 | 6,798 | 62.45 |
+| 4 ordinary | 33.10 | 6,532 | 60.50 |
+| Baseline, repeat | 32.87 | 6,267 | 57.89 |
+| 4 protected, repeat | 33.10 | 6,532 | 60.26 |
+
+The log check had just run the first prompt with 4 protected slots. On the first
+comparison that prompt accounted for most of the speed difference (35.28 vs 30.98).
+With the order reversed and no separate warm-up, it ran at 31.00 vs 30.89. The
+five-prompt repeat gained 0.7% while using about 265 MiB more memory and reading
+4.1% more from disk. I kept the 12-slot base with 8 lookahead and zero protected
+slots. This leaves memory available for the OS file cache and longer contexts.
+
+All 30 confirmation responses matched the corresponding greedy baseline, including
+reasoning. Swap usage was 374.25 MiB before the sweep and after each worker. The
+system swap-out count stayed flat from the first sampled baseline through the final
+worker. No long-context cache test was run.
+
+### NemoChonk standalone MTP
+
+The [standalone Q6_K MTP head](docs/les/speculative-decoding.md#nemochonk-nano-standalone-mtp)
+ran from the external build drive. Its 512 experts are resident MXFP4 tensors. The
+IQ3_S target and prepared experts stayed on the internal SSD. I used the five cache
+confirmation prompts, 192-token cap, temperature 0, seed 1, low effort, prompt caching
+off, 131,072 context, F16 KV and depth 8. The 1-proposal worker used 2 decode rows
+and 12 base slots. Two proposals used 3 rows and 22 base slots. Each worker started
+fresh and the OS file cache stayed warm between runs.
+
+Mean decode rates are arithmetic means of the five server rates. Acceptance is summed
+over the requests. Footprint is the largest sample after a response. Reads are the
+worker's macOS disk read counter delta from readiness through the five requests,
+including prefill. These measurements exclude loading the draft.
+
+| Run order | Tokens/s | Accepted / proposed | Sampled MiB | Disk GiB |
+|---|---:|---:|---:|---:|
+| 1 proposal | 31.54 | 415 / 537 | 8,216 | 97.7 |
+| 2 proposals | 32.04 | 539 / 827 | 8,935 | 111.2 |
+| Previous serial build | 32.16 | — | 6,267 | 67.9 |
+| 2 proposals, minimum probability 0.6 | 32.75 | 489 / 642 | 8,945 | 107.2 |
+| Current serial build | 32.17 | — | 6,267 | 67.5 |
+| 1 proposal, repeat | 31.66 | 415 / 537 | 8,225 | 96.1 |
+
+The five greedy messages, including reasoning, matched the previous serial build
+for every setting. The confidence threshold raised acceptance from 65.2% to 76.2%
+for two proposals. That setting gained 1.8% over current serial decode but increased
+average prompt time from 948 to 1,194 ms and worker disk reads by 59%. It also added
+about 2.6 GiB to the largest sampled footprint. The single-token draft saved less
+verification work than it cost. Serial decoding remains the default. No long-context
+or sampling comparison was run.
+
+The first two MTP runs let the automatic memory estimator attempt to construct the
+standalone draft before the shared target tensors were available. The estimate failed
+but the real worker loaded. Subsequent draft runs disabled fitting. The supplied
+profile instructions use `fit` set to `"off"`.
+
+The standalone router test with two proposals and the 0.6 threshold accepted 101 of
+129 proposals and matched the previous serial response. Replaying one or two tokens
+after rollback passed the CPU and Metal architecture checks. All 15 router tests and
+the signed app self-test passed. Inkling and Flash Next Coder matched the previous
+build on two greedy prompts each. Both ran faster on the second build with an
+uncontrolled external-drive file cache. Flash Next and Qwen3.6 weights were unavailable.
+
+### NemoChonk multi-row verification
+
+I profiled the first two prompts from the standalone MTP test with synchronous
+forward timing and speculative tracing. Each row routes to 10 experts in each
+of 28 layers. A three-row check shared about 24% of its 840 selections across
+rows. Each distinct layer and expert pair still needs its weights available.
+Requested bytes include prefetches and file cache hits.
+
+| Target forward pass | Calls | Mean ms | Distinct layer and expert pairs | Requested MiB per call |
+|---|---:|---:|---:|---:|
+| Serial | 382 | 30.39 | 280 | 466 |
+| One proposal | 209 | 52.43 | 472 | 795 |
+| Two proposals, threshold 0.6 | 117 | 70.18 | 636 | 1,031 |
+| Two proposals, threshold 0.6, overlapping reads and compute | 117 | 66.48 | 636 | 1,031 |
+
+Of 117 full three-row checks, 83 accepted both drafts, 22 accepted one and 12
+accepted neither. Including the guaranteed token gives 2.61 tokens per full
+check. The previous graph spent 2.31 times the serial forward time on that
+check, leaving little room for drafting, shorter checks and rollback. The
+threshold also produced 21 two-row and 39 single-row target calls.
+
+The new Metal path starts the shared network and resident expert work while
+missing weights load. It reduced three-row time by 5.3% with essentially unchanged
+read requests. The experiment with 20 demand readers averaged 33.27 tokens/s
+against 33.26 with 12 on the same two prompts. Changing prefetch dispatch and
+testing 4, 8 and 16 concurrent reads gave 32.23 to 33.09 tokens/s. I kept the
+original reader settings.
+
+The following runs used the five-prompt setup above with timing probes off.
+The two-proposal profile used a minimum confidence of 0.6 unless indicated.
+The final three runs reversed the order of the main comparison.
+
+| Run order | Tokens/s | Accepted / proposed | Sampled MiB | Disk GiB | Mean prompt + decode seconds |
+|---|---:|---:|---:|---:|---:|
+| New MTP | 35.15 | 489 / 642 | 8,945 | 98.1 | 6.59 |
+| New MTP, threshold 0.85 | 34.97 | 421 / 465 | 8,945 | 96.8 | 6.65 |
+| Previous MTP | 33.52 | 489 / 642 | 8,947 | 99.9 | 6.90 |
+| Previous serial | 32.57 | — | 6,267 | 62.3 | 6.81 |
+| New serial | 32.52 | — | 6,267 | 62.6 | 6.82 |
+| Previous MTP | 33.33 | 489 / 642 | 8,947 | 100.7 | 6.93 |
+| New MTP | 34.87 | 489 / 642 | 8,945 | 100.7 | 6.68 |
+
+All greedy messages including reasoning matched the previous serial build.
+Across the two runs at 0.6 the optimized path averaged 35.01 tokens/s, up 4.7%
+over previous MTP and 7.6% over serial. Mean prompt plus generation time fell
+from 6.81 seconds for serial to 6.63 seconds for optimized MTP. The slower prompt
+stage offsets much of the decode gain on these short responses. The 0.85 cutoff
+accepted a larger fraction of drafts but produced fewer accepted tokens overall.
+
+Serial remains the app default. The optional MTP profile adds about 2.6 GiB
+to sampled footprint and 59% to worker disk reads compared with serial.
+The system swapout counter stayed unchanged through these comparisons.
+Long contexts and non-greedy sampling remain untested.
+
+Metal phase tests covered all four routed IQ formats across one to three rows,
+including changes of expert rank between rows. The NemoChonk architecture tests,
+signed app self-test and router check passed. The router accepted 101 of 129
+drafts and matched the reference message. Inkling and Flash Next Coder matched
+both previous-build messages each. Both were faster on the second run, but
+the external-drive cache was uncontrolled and the system swapout counter rose
+during these separate regression checks. These runs do not establish speed parity.
+Flash Next and Qwen3.6 weights were unavailable.
+
+### NemoChonk expert reuse during MTP
+
+I traced the same five 192-token greedy responses with serial decoding and the
+two-proposal MTP profile at 0.6. A temporary probe sampled the slot map under
+the layer lock before demand allocation. It recorded every selected expert in
+row order, distinguishing an absent slot, a prefetch awaiting its first use
+and a previously used weight. The analysis excludes warm-up and prefill,
+resets history per prompt and counts each layer and expert pair once per
+step. Requests below are for expert weights. The file cache may satisfy them.
+
+| Target step | Steps | Selections | Distinct | Previously used | Prefetched | Demand loads |
+|---|---:|---:|---:|---:|---:|---:|
+| Serial | 955 | 280 | 280 | 108.95 | 82.83 | 88.22 |
+| MTP, one row | 105 | 280 | 280 | 142.55 | 59.19 | 78.26 |
+| MTP, two rows | 80 | 560 | 467.91 | 198.81 | 110.74 | 158.36 |
+| MTP, three rows | 281 | 840 | 633.07 | 240.28 | 127.38 | 265.42 |
+
+A full three-row check already shares weights for 24.6% of selections. The
+slot manager publishes the mapping when it queues a demand load, so subsequent
+rows selecting that expert resolve to the same slot. The Metal kernel still
+multiplies each row's input by those weights. Reusing the output would ignore
+the different inputs.
+
+All 85,073 MTP selections shared with the immediately preceding step were
+still resident, as were all 83,587 in serial. Across the 955 generated tokens
+after the first token of each response, MTP needed 256.26 distinct pairs per
+token versus 280 for serial. Fewer of those arrived via prefetch, so MTP
+issued 99.97 demand loads per token versus 88.22. Of 95,468 MTP demand loads,
+72,070 were for experts used at least two steps earlier in the same response.
+
+I also replayed the MTP selections in a simulated 30-slot least-recently-used
+cache per layer without prefetching. Refreshing the highest-ranked experts
+last raised mean hits from 234.53 to 236.00 per step. Refreshing experts
+shared by more rows last gave 235.34. These small differences did not justify
+a replacement policy change. Adding four or eight slots in the simulation
+gave 248.94 and 261.94 hits per step. These estimates omit displacement from
+lookahead and cannot predict throughput.
+
+The live comparison used the original binary with tracing off and eight
+lookahead slots. I set the base window to 22, 26, 30 and 22 in that order.
+The OS file cache was warmer than in the earlier verification tests, so
+compare these settings within this sweep.
+
+| Total slots per layer | Tokens/s | Sampled MiB | Worker disk GiB | Mean prompt + decode seconds |
+|---|---:|---:|---:|---:|
+| 30 | 36.85 | 8,945 | 84.5 | 6.294 |
+| 34 | 37.15 | 9,210 | 87.4 | 6.274 |
+| 38 | 37.30 | 9,475 | 87.7 | 6.265 |
+| 30, repeat | 36.79 | 8,945 | 84.4 | 6.308 |
+
+Eight extra slots improved decode by 1.3% against the mean of both baselines.
+With prompt processing included, they saved 36 ms per response on average.
+They cost 530 MiB of sampled footprint and worker disk reads rose by about
+4%. Each setting accepted 489 of 642 drafts. The five greedy messages matched
+the serial reference throughout. I kept 30 slots for the optional MTP profile
+to leave more memory for the file cache and longer contexts.
+
+A separate trace with 38 slots confirmed the same 244,726 distinct selections
+across steps. Previously used weights covered 111,456 selections, up from
+98,391. Prefetch covered 55,809, up from 50,867. Demand loads fell from
+95,468 to 77,461 (18.9%). This counts requests made at routing time and
+excludes speculative reads of unused experts. The disk counters above include
+prefill and reflect OS caching, so a drop in demand loads need not reduce
+physical reads. The system swapout count was unchanged during the four timed
+runs and the final trace.
+
+### NemoChonk shared Metal weight decoding experiment
+
+I tested sharing the quantized weight lookup across two or three verification
+rows that select the same slot. For each active expert, the first matching
+column accumulated separate dot products for all matching inputs and wrote
+the results to their original router ranks. Single occurrences used the
+existing matrix-vector implementation. This covered both resident and missing
+phases of IQ2_XXS, IQ2_S, IQ3_XXS and IQ3_S up and down projections.
+
+The first two prototypes found matches by comparing signed slot IDs in
+Metal. One used vector accumulators and the other used separate scalar sums.
+Both passed the existing numerical tolerance on the small phase test but
+showed rounding differences against the ordinary kernel in all four formats
+when checked for exact equality. The largest observed scalar discrepancy was
+about 0.0000043. Matching greedy messages on a small suite cannot establish
+equivalence for other inputs.
+
+The third variant computed the groups once during CPU slot assignment and
+encoded the matching column positions in the signed IDs for the vector kernel.
+I ran the same five 192-token prompts at temperature zero with two proposals,
+threshold 0.6 and 30 slots. The controls used the saved unmodified binary.
+
+| Run order | Mean tokens/s | Worker disk GiB |
+|---|---:|---:|
+| Metal matching, vector sums | 35.02 | 99.2 |
+| Metal matching, scalar sums | 35.02 | 98.9 |
+| Original | 35.20 | 98.2 |
+| CPU matching, vector sums | 34.98 | 99.0 |
+| Original repeat | 35.26 | 97.6 |
+
+Every run accepted 489 of 642 proposals and matched all five greedy reference
+messages including reasoning. No variant showed a throughput benefit. The
+differences were less than 1% and the OS file cache was uncontrolled. I
+restored the original kernels, slot manager and binary. The app is unchanged.
+
+### NemoChonk recurrent snapshots
+
+A temporary server probe timed the five 192-token prompts with two proposals,
+minimum confidence 0.6 and 30 expert slots. The target accepted 489 of 642
+drafts. All 107 partial or full rejections used the existing snapshots.
+No target checkpoint restore or replay occurred.
+
+| Tokens rolled back | Checks | Mean time removing the suffix from both contexts |
+|---|---:|---:|
+| 0 | 254 | 161 µs |
+| 1 | 61 | 174 µs |
+| 2 | 46 | 181 µs |
+
+The two sequence removal calls took 59.9 ms total across 361 checks, including
+41.0 ms on fully accepted checks. These are host timings and include any wait
+inside those calls. Cloning the sampler took 33.1 ms total. Sampling and
+acceptance took 205.8 ms. The probe was removed before comparing throughput.
+
+The larger cost to investigate was preparing snapshots on every check.
+NemoChonk updates the state three times per token. The previous graph padded
+one initial state to seven slots so the delta kernel could return seven
+successive states. For three tokens it saved updates 3 through 9 and copied
+only 3, 6 and 9 into the recurrent cache. The compact path reads one state
+and writes just those three. A shorter two-token check saves updates 3 and
+6 and keeps the original input for a full rollback.
+
+Each FP32 state spans 32 layers × 24 heads × 128 × 128 values, or 48 MiB.
+Removing the seven-slot pad and four intermediate state writes eliminates
+528 MiB of logical writes per full check. This is a tensor size calculation.
+Actual memory traffic depends on caching. The persistent rollback cache
+still stores three states.
+
+The final build uses a Metal function constant for the number of updates per
+token. The compiler can specialize the ordinary one-update path separately.
+I ran the previous and final binaries in both orders, without probes, using
+the same prompts and settings as the shared-weight experiment.
+
+| Run order | Mean tokens/s | Mean prompt + decode seconds | Worker disk GiB |
+|---|---:|---:|---:|
+| Previous | 35.12 | 6.630 | 98.8 |
+| Compact | 34.92 | 6.639 | 90.2 |
+| Compact repeat | 36.68 | 6.349 | 89.5 |
+| Previous repeat | 36.12 | 6.433 | 89.2 |
+
+Mean rates were 35.80 and 35.62 tokens/s for compact and previous respectively.
+All five messages matched, including reasoning, and both builds accepted
+489 of 642 proposals per run. The first compact run had an unusually slow
+second request (30.35 tokens/s versus 39.39 on the repeat). I retained it in
+the mean. The comparison changed direction with order and the OS file cache
+was uncontrolled, so the end-to-end speed difference is inconclusive.
+All four workers reported 389.12 MiB of system swap in use after shutdown.
+
+The ordinary serial path measured 33.18 tokens/s before and 33.11 after,
+with identical messages and the same 6,267 MiB sampled footprint. The
+multi-row checks also matched that serial output. All 32 Metal delta-net
+comparisons against CPU passed, including the new compact three-token and
+two-sequence cases. NemoChonk replay after removing one or two tokens
+passed on batches of two, three and four tokens.
+
+For an isolated comparison I built two graphs with the same deterministic
+FP32 inputs, 24 heads and a 128-wide state. The original graph used the
+seven-slot pad and the regular delta kernel. The compact graph used the same
+updates with a snapshot interval of three. Both excluded the subsequent
+cache copies. On each backend all attention scores and every populated
+token-boundary snapshot compared byte for byte with the original graph.
+The Metal timings are medians of 41 synchronized graph executions in
+alternating order, each with eight independent layers.
+
+| Tokens per sequence | Sequences | Original µs/layer | Compact µs/layer |
+|---|---:|---:|---:|
+| 2 | 1 | 89.75 | 33.00 |
+| 3 | 1 | 97.25 | 34.63 |
+| 4 | 2 | 172.63 | 59.50 |
+
+I kept compact snapshots for the lower cost of the isolated operation and
+identical results. The app still defaults to serial decoding. The Metal
+compute buffer reported at worker shutdown went from 167.09 to 163.83 MiB.
+The allocator reuses scratch space across layers, so reducing writes by
+hundreds of MiB per check saves little resident memory.
+
+Inkling and Flash Next Coder matched the previous build on two prompts each.
+Both ran faster on the second build after warming the external-drive cache,
+which prevents a controlled speed comparison. Flash Next and Qwen3.6
+weights were unavailable. The MTP router accepted 101 of 129 proposals and
+matched the reference response.
+
+I repeated the five prompts and read macOS `ri_lifetime_max_phys_footprint`
+from `proc_pid_rusage` version 4 after each response. These are worker peaks
+through the last response, including loading and warm-up. All runs used a fresh
+worker. Requests disabled prompt reuse, but the server still stored displaced
+prompts when its RAM cache was enabled.
+
+| Worker | RAM cache limit MiB | Peak footprint MiB | Mean tokens/s |
+|---|---:|---:|---:|
+| Previous MTP | 1,024 | 8,944 | 35.43 |
+| Compact MTP | 1,024 | 8,947 | 35.97 |
+| Serial | 1,024 | 6,267 | 33.38 |
+| Compact MTP | 0 | 8,503 | 37.27 |
+
+Compact snapshots made no material difference to peak memory. Disabling the
+server prompt cache with `--cache-ram 0` saved 444 MiB on this workload,
+consistent with 443.4 MiB of cached prompts reported before the fifth request.
+All messages matched the previous serial reference. The cache-off run also
+read less from disk with a warm OS file cache. A single run cannot establish
+a speedup. Returning to a cached conversation may require more prompt processing
+with the server cache disabled. I kept the 1,024 MiB default. The signed
+NemoChonk app passed its local engine self-test.
+
+### NemoChonk TensorFold DFlash2
+
+I converted [TensorFold's 921.7M parameter draft](https://huggingface.co/TensorFold/NemoChonk-Nano-95B-A7B-DFlash2/tree/58774b4a72a121a0ed1dfdb33de1504649b11a3f)
+to GGUF. See [conversion and launch instructions](docs/les/speculative-decoding.md#nemochonk-nano-tensorfold-dflash2).
+MoEShift uses linear verification of short blocks. It reads the normalized
+combination of the target's three streams after blocks 0, 10, 19, 29 and 39.
+I verified that the final readout matches the one supplied to MTP. I did
+not compare intermediate activations with TensorFold's own runtime.
+
+The initial BF16 smoke test on the sum-of-squares prompt used two proposals,
+no confidence cutoff and a 96-token cap. It accepted 50 of 89 proposals
+and ran at 16.95 tokens/s. The following comparisons used the Q8_0 draft
+and the earlier five greedy prompts with a 192-token cap, temperature zero,
+seed 1 and low reasoning effort. All workers used 131,072 context, F16 KV,
+eight lookahead slots, a 1,024 MiB prompt cache and a 0.6 confidence cutoff.
+Each request disabled prefix reuse. Two proposals used 30 slots per expert
+layer and three used 40. Peak memory is the worker lifetime maximum physical
+footprint through the fifth response. Disk reads include prompt processing
+after worker readiness. The file cache was uncontrolled.
+
+| Run order | Tokens/s | Accepted / proposed | Peak MiB | Disk GiB | Mean prompt + decode seconds |
+|---|---:|---:|---:|---:|---:|
+| Previous MTP, 2 | 36.91 | 489 / 642 | 8,946 | 88.3 | 6.32 |
+| DFlash2, 2 | 29.45 | 422 / 547 | 8,367 | 73.9 | 7.56 |
+| DFlash2, 3 | 28.66 | 456 / 615 | 9,088 | 76.3 | 7.85 |
+| Current MTP, 2 | 36.81 | 489 / 642 | 8,946 | 88.0 | 6.33 |
+
+Every greedy response including reasoning matched the previous serial
+reference. Two-proposal DFlash2 saved about 580 MiB of peak memory but
+decoded 20% more slowly than current MTP. It accepted a similar fraction
+of proposals while producing fewer accepted tokens. A separate profiling run
+measured 15.6 ms per draft decode over the first 252 calls. Wider checks
+consumed the memory savings and reduced throughput further. MTP remains
+the recommended draft. The DFlash2 profile is optional. Long-context,
+sampling and tree verification performance are unknown.
+
+In a separate router test with prefix reuse enabled, the repeated prompt
+reused 28 of 32 input tokens. Both responses matched the reference and
+accepted 101 of 130 proposals. The MTP router also matched the reference.
+The Q8 conversion was byte-identical on repeat. The readout and rollback
+architecture checks and the signed NemoChonk app self-test passed. Inkling
+and Flash Next Coder matched both previous-build messages each. Both were
+faster on the second run with an uncontrolled external-drive cache, so speed
+parity is unconfirmed. Flash Next and Qwen3.6 weights were unavailable.
+
+### NemoChonk MTP app default
+
+The app and wizard now use the [two-proposal Q6_K MTP profile](docs/les/speculative-decoding.md#nemochonk-nano-standalone-mtp).
+The target, experts and verified head are together on the internal SSD under
+`~/.moeshift/models/nemochonk-nano-95b-a7b-preview-gsq-rco-iq3-s/`.
+
+With the signed app's engine and generated config, two greedy 192-token replies
+to the same Python sum-of-squares prompt matched the serial reference. Each
+accepted 101 of 129 proposals. The second request reused 28 of 32 prompt tokens
+and processed the remaining four in 138 ms. Decode measured 34.51 and 42.70
+tokens/s respectively. This single prompt checks integration and cache reuse.
+
+### NemoChonk long-context sweep with MTP
+
+One fresh signed app worker per length, in ascending order. Each received a
+synthetic archive of numbered build reports between a project codename and a
+request to recall it and explain a Python interval merge. I repeated each request
+immediately in the same slot with prefix reuse enabled. Both requests used
+temperature zero, seed 1, low effort and a 192-token output cap. The profile
+kept 131,072 context, F16 KV, 512-token batches, two MTP proposals with a 0.6
+threshold, one checkpoint and a 1,024 MiB prompt cache.
+
+| Input tokens | First prefill s | Prefill tok/s | First decode tok/s | Repeat prefill ms | Repeat decode tok/s | Peak GiB | First request reads GiB |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 4,096 | 26.06 | 157.2 | 34.12 | 167 | 36.95 | 8.41 | 111.9 |
+| 16,370 | 94.34 | 173.5 | 33.42 | 169 | 30.70 | 8.79 | 397.8 |
+| 32,768 | 198.45 | 165.1 | 28.46 | 214 | 29.40 | 9.09 | 780.1 |
+| 65,528 | 449.91 | 145.6 | 26.67 | 218 | 27.64 | 10.24 | 1588.0 |
+
+Times come from the worker. Peak is the worker lifetime maximum physical
+footprint through both requests. Reads come from the worker disk counter
+across prefill and decode, excluding startup. The OS file cache was uncontrolled.
+System swap stayed at 389.12 MiB with no additional swapouts.
+
+Every repeat reused all but four input tokens. At 65,528 tokens the first
+request took 457.17 seconds end to end and the repeat took 7.23 seconds.
+This tests immediate checkpoint reuse only. All eight requests exhausted the
+output cap before a final answer, so this sweep cannot establish recall quality.
+
+The complete generated messages matched within each pair except at 32,768
+tokens. There the reasoning shared an 865-character prefix before diverging.
+The repeat restored a checkpoint at 32,764 tokens. The following experiment
+isolates the discrepancy.
+
+### NemoChonk 32K MTP checkpoint investigation
+
+Using the signed app worker and the same 32,768-token prompt, I compared a
+fresh request, two immediate repeats, a full reprocess (`cache_prompt=false`)
+and two further repeats. The prompt cache remained enabled at 1,024 MiB.
+At a 192-token cap both full prefills produced the original fresh message.
+All four restored requests produced the original cached variant. These are
+comparisons of the entire assistant message, including reasoning.
+
+The MTP implementation in `common/speculative.cpp` pairs each input token
+with the previous target hidden vector. The first row of a batch takes that
+vector from `pending_h`. At position zero the worker clears it. On checkpoint
+restore, `tools/server/server-context.cpp` loads the target and draft contexts
+but leaves this separate vector at the end of the preceding generation.
+
+A diagnostic binary saved the 3,072 FP32 values immediately before position
+32,764 on the fresh pass. I changed only the vector at that position on
+selected replays. Each replay processed four prompt tokens and reused 32,764.
+
+| Boundary vector | Trials | Accepted / proposed each | 192-token result |
+|---|---:|---:|---|
+| Fresh prefill | 1 | 85 / 126 | Fresh |
+| Unmodified restore | 1 | 82 / 126 | Cached variant |
+| Saved prompt vector | 3 | 85 / 126 | Fresh |
+| Reinserted stale vector | 1 | 82 / 126 | Cached variant |
+
+With the stale vector, one second proposal's probability fell from 0.630738
+to 0.599654, crossing the 0.6 threshold. At generated offset 22 (zero-based),
+verification used two rows instead of three. The first row's target hidden
+vector differed there despite the same input token. The first differing
+first-row input token appeared at offset 175. With the saved prompt vector the first
+row of each verification batch matched the fresh pass byte for byte. A
+separate replay with the saved vector and proposals suppressed also produced
+the fresh 192-token message. This diagnostic binary was never installed.
+
+With a 1,536-token cap, the signed worker's full reprocess produced 1,030
+tokens and its immediate repeat produced 1,189 tokens. The visible answers
+differed. The diagnostic replay with the saved vector matched the full
+reprocess exactly, including reasoning and 562 of 689 accepted proposals.
+Both answers recalled Juniper. I checked both generated interval functions
+against a reference that merges connected runs on a half-unit grid. Each
+passed all 69,905 ordered inputs of zero through four intervals with endpoints
+in {-1, 0, 1, 2}, including 58,794 cases requiring rejection of reversed
+endpoints. This is one prompt and does not measure general quality.
+
+### NemoChonk MTP checkpoint fix
+
+The server now saves the pending target row in each NemoChonk MTP prompt
+checkpoint and restores it for the destination sequence before resuming
+prefill. This adds 12 KiB per checkpoint to the cache accounting. The
+32K checkpoint grew from 54.188 to 54.200 MiB. Draft verification rollback
+and the other model profiles keep their existing behavior.
+
+I reran the 32K experiment with the signed app's worker. Both builds used
+the same model files, MTP settings, 1,024 MiB prompt cache and greedy
+sampling. Each repeat reused 32,764 tokens and processed four.
+
+| Worker | Request | Prompt time | Decode tok/s | Generated | Accepted / proposed | Matches previous fresh message |
+|---|---|---:|---:|---:|---:|---|
+| Previous | Full | 201.01 s | 32.90 | 1,030 | 562 / 689 | Yes |
+| Previous | Repeat | 216 ms | 32.65 | 1,189 | 620 / 795 | No |
+| Fixed | Full | 199.72 s | 32.66 | 1,030 | 562 / 689 | Yes |
+| Fixed | Repeat | 219 ms | 32.57 | 1,030 | 562 / 689 | Yes |
+
+Both further cached requests capped at 192 tokens matched the previous
+fresh 192-token message and accepted 85 of 126 proposals each. Comparisons
+include reasoning. Peak worker footprint through the four fixed requests
+was 9,315 MiB with no new swapouts. These single runs check correctness
+and do not establish a speed difference.
+
+The [real-model regression test](tests/test-nemochonk-mtp-cache.py) also
+exposes the bug at 4,096 input tokens. The previous worker accepted 93/117
+drafts after full prefill and 92/118 on repeat despite identical text. The
+fixed worker produced the same text and 93/117 on all three requests.
+The signed app self-test and all 15 router tests passed.
+
+I compared Inkling and Flash Next Coder on a capital question and a Python
+sum-of-squares request, each capped at 64 tokens. All messages matched in
+previous, fixed, fixed, previous order. Mean decode rates in that order were
+11.68, 39.85, 39.99 and 40.19 tokens/s for Inkling and 2.29, 3.97, 7.40 and
+3.68 for Coder. The external drive's file cache was uncontrolled, especially
+on the first run. Coder timings varied too much to establish speed parity.
+Flash Next and Qwen3.6 weights were unavailable.
+
+### NemoChonk prefill batch sweep
+
+I varied `prefill-max-tokens` in temporary worker arguments with the signed
+NemoChonk engine after the MTP checkpoint fix. The shared bank has 512 slots
+and prefill bypasses the OS file cache for expert reads. A batch can reuse a
+loaded expert across its rows. The next batch traverses the layers again.
+Staged whole-layer reads are currently limited to the Qwen paths.
+
+Each size used a fresh worker with 131,072 context, F16 KV, two MTP proposals
+at 0.6 and a 1,024 MiB prompt cache. Each first request had zero cached tokens.
+I used the 4,096-token archive from the checkpoint test and a 192-token cap.
+The first four runs were in ascending order. I repeated the two endpoints
+in reverse order after the 32K test. The file cache was uncontrolled.
+
+| Batch | First prefill s | Second fresh prefill s | Mean prefill s | Mean approximate prefill reads GiB | Peak worker GiB |
+|---:|---:|---:|---:|---:|---:|
+| 512 | 26.87 | 20.96 | 23.91 | 106.9 | 8.41 |
+| 1,024 | 16.57 | — | 16.57 | 60.5 | 8.43 |
+| 2,048 | 12.92 | — | 12.92 | 37.4 | 8.48 |
+| 4,096 | 10.68 | 10.34 | 10.51 | 20.9 | 8.57 |
+
+Reads use the last worker disk counter sample before request start plus the
+reported prompt time, sampled every 50 ms and relative to the pre-request
+counter. This estimate excludes most decode I/O. All 12 messages including
+the immediate cached repeats matched and accepted 93 of 117 drafts each.
+Each repeat processed four tokens in 140–179 ms. At the two endpoints,
+mean prefill time fell 56% and estimated reads fell 80%.
+
+The 32,768-token archive took 106.20 s to prefill at 4,096 (308.5 tokens/s,
+about 172.6 GiB read). The 512-token run above took 199.72 s on the same
+input with a longer output cap. The new first and cached responses matched
+the 192-token reference, with 85 of 126 proposals accepted and 32,764
+tokens reused on repeat. Peak worker footprint through the repeat was
+9.26 GiB. The first 4,096 tokens took 10.29 s and the final 4,092 before
+the checkpoint took 16.35 s.
+
+I also supplied `src/models/nemochonk.cpp` and asked for a numbered
+explanation of the sparse attention mask (8,588 input tokens). I ran 512
+then 4,096 with a 768-token cap and immediate cache repeats. These four
+messages matched but exhausted the cap during reasoning. In reverse order
+with a 3,072-token cap both completed and the 1,508-token messages matched
+exactly, including reasoning. Both accepted 728 of 976 proposals.
+
+| Batch | Prefill s, two fresh runs | Mean estimated prefill reads GiB | Peak worker GiB | Complete answer decode tok/s |
+|---:|---:|---:|---:|---:|
+| 512 | 48.57, 49.74 | 210.0 | 8.51 | 37.54 |
+| 4,096 | 24.85, 24.96 | 56.5 | 8.68 | 37.01 |
+
+No new swapouts occurred. Worker footprint is the macOS lifetime physical
+footprint counter. It does not establish total system memory headroom.
+The attention indexer builds intermediate scores proportional to batch
+size times cached keys. The profile stayed at 512 during this sweep
+pending the longer tests below.
+
+### NemoChonk long-context prefill batch limits
+
+A fixed 4,096-token batch did not pass the 64K memory check. After the
+worker processed 45,056 tokens, macOS reported 10,300 new swapouts on
+the system. The guard requested shutdown and I killed the benchmark worker
+when it continued processing the in-flight request. I skipped fixed 4,096
+at 128K. The macOS pressure flag still read normal. A half-second sample
+at that batch boundary showed 25.54 GiB of system wired memory, up from
+19.92 GiB in the preceding sample. Other workloads were uncontrolled.
+These counters cannot attribute swapouts to a specific process.
+
+I tested a separate local worker with the same 4,096 maximum and a smaller
+limit on how many prompt tokens the server collects at each step. The limit
+depends on the number of tokens already in the slot when the batch starts.
+Checkpoint splits and the final four-token replay were unchanged.
+
+| Starting position | Maximum prompt tokens per batch |
+|---|---:|
+| 0–16,383 | 4,096 |
+| 16,384–49,151 | 2,048 |
+| 49,152–98,303 | 1,024 |
+| 98,304 and above | 512 |
+
+The goal is to bound the indexer score tensors as the number of keys grows.
+The app still used 512 during this separate worker experiment. Each test
+used a fresh worker, the numbered archive prompt, temperature zero, seed 1,
+low reasoning effort, 131,072 configured context, F16 KV, two MTP proposals
+at 0.6, and 1,024 MiB of prompt cache. System readings were sampled about
+twice per second. The guard was configured to halt the adaptive runs on pressure warnings,
+new swapouts or less than 2.8 GiB of free plus file-backed pages combined.
+
+At 65,528 input tokens the adaptive run took 310.43 s for prefill, 31% less
+than the earlier 449.91 s at 512. Disk reads over the first request including
+decode fell from 1,588 to 709 GiB. Both the fresh and cached messages matched
+the earlier 192-token reference exactly. Both accepted 95 of 127 proposals.
+The repeat evaluated four tokens in 167 ms. Peak worker footprint was
+10.41 GiB and sampled system wired memory peaked at 17.69 GiB.
+
+The near-128K test left room for generation in the configured context.
+Neither adaptive run triggered the memory guard. Both repeated the prompt
+in the same slot without truncation.
+
+| Input tokens | Prefill | Prefill tok/s | First decode tok/s | Repeat prefill | Repeat decode tok/s | Peak system wired GiB |
+|---:|---:|---:|---:|---:|---:|---:|
+| 65,528 | 310.43 s | 211.1 | 26.58 | 167 ms | 30.77 | 17.69 |
+| 130,808 | 892.98 s | 146.5 | 24.62 | 200 ms | 26.26 | 20.16 |
+
+At 130,808 tokens, the repeat reused 130,804 tokens. Both messages were
+identical and accepted 97 of 124 proposals. There was no 512-token baseline
+at this length. The 192-token limit ended all four generations during
+reasoning, so this checks repeatability and throughput, not answer quality.
+These single runs support further testing of adaptive batches. They do
+not establish safe memory limits with concurrent GPU workloads.
+
+### NemoChonk adaptive prefill default
+
+The app and onboarding template now use the [schedule above](#nemochonk-long-context-prefill-batch-limits).
+The server caps the new tokens collected for each NemoChonk prompt batch
+according to the prefix already in the slot, including reused tokens. A
+smaller user batch limit still applies. The expert bank stays at 512 slots.
+The other seven profiles are unchanged.
+
+The rebuilt signed app generated a 4,096 maximum with the 1,024 MiB prompt
+cache and two MTP proposals at 0.6. I ran its worker on the same 32,768-token
+archive used for the checkpoint fix. The log shows steps of 4,096 through
+16,384 tokens, then steps of 2,048 until the final checkpoint split.
+
+| Worker | First prefill | First request disk reads including decode | Peak worker GiB through repeat | Repeat prefill |
+|---|---:|---:|---:|---:|
+| Previous 512 | 199.72 s | 843.7 GiB | 9.10 | 219 ms |
+| Adaptive | 117.33 s | 306.9 GiB | 9.26 | 161 ms |
+
+Both 1,030-token messages matched the previous full prefill, including
+reasoning. Both accepted 562 of 689 proposals. The repeat reused 32,764
+tokens. No new swapouts occurred. First prefill was 41% shorter in this
+comparison. These were separate runs with an uncontrolled file cache.
+The 64K and near-128K results above used the experimental worker.
+I also checked the final limit function at every position through 131,071
+with eight configured ceilings from 128 to 6,144 tokens.
+
+The packaged app passed its self-test and the 4K cache test matched all
+three messages and proposal counts. The router and onboarding suites each
+passed 15 tests.
+
+Inkling and Flash Next Coder matched the previous binary on the capital
+and Python prompts in previous, adaptive, adaptive, previous order.
+Mean decode rates in that order were 11.65, 40.22, 40.31 and 40.37 tokens/s
+for Inkling and 2.45, 10.77, 9.96 and 10.51 for Coder. The first external
+drive run was much slower than subsequent runs for both models. These
+samples do not establish exact speed parity. Flash Next and Qwen3.6 weights
+were unavailable.
+
+### NemoChonk indexer query groups
+
+The score tensor for the four-head attention indexer has one FP32 value
+per cached key, head and query. The transpose needs a second tensor of
+the same size. At 98,304 keys and 1,024 queries each occupies 1,536 MiB.
+The new graph scores a subset of query rows, selects each row's top 2,048
+keys and joins only the resulting indices. The score tensors can then be
+reused. Each row still uses the same keys, mask, per-head rectification,
+weights and reduction order. The expert batch schedule stays unchanged.
+
+For a single stream the query group aims for 128 MiB per score tensor.
+The row limit rounds down to a multiple of 32, with a minimum of 64.
+If the final group would have fewer than 32 rows, the preceding group
+gives up one 32-row tile. The single-stream assumption is necessary for
+the contiguous views. Multiple streams keep the original full-width
+calculation.
+
+I compared the original and grouped scoring graphs from key/query inputs
+through top-k with deterministic FP16 keys of width 128, FP32 queries,
+head weights and causal masks. The graph allocator sizes below include
+inputs and output, with input storage protected from reuse across executions.
+The timings are medians of five synchronized Metal runs per graph. Each
+pair compared every selected key index in order. The first shape covers
+a would-be one-row tail. The CPU comparison used that shape only.
+
+| Keys | Queries | Previous MiB | Grouped MiB | Previous ms | Grouped ms | Different indices |
+|---:|---:|---:|---:|---:|---:|---:|
+| 4,096 | 2,049 | 293 | 289 | 19.96 | 20.13 | 0 |
+| 16,384 | 4,096 | 2,316 | 652 | 166.46 | 163.88 | 0 |
+| 32,768 | 2,048 | 2,316 | 652 | 170.49 | 167.93 | 0 |
+| 65,536 | 1,024 | 2,322 | 658 | 175.72 | 173.42 | 0 |
+| 98,304 | 1,024 | 3,482 | 698 | 271.38 | 268.10 | 0 |
+| 131,072 | 512 | 2,337 | 673 | 181.26 | 179.80 | 0 |
+
+The CPU outputs also matched. These allocations measure the isolated
+graph. Whole-worker peak footprint and system wired memory are separate
+measurements. The latter includes concurrent apps and brief changes between
+half-second samples can be missed.
+
+For end-to-end checks I used the same archive, adaptive batch limits,
+MTP settings, prompt cache and seed as the preceding tests. I compared
+against the previous 32K app run and the 64K and near-128K adaptive worker
+runs. Each pair is one fresh request followed by an immediate cached repeat.
+All six messages and draft counts matched the corresponding references.
+The 32K replies completed at 1,030 tokens. The longer prompts had a 192-token
+cap and stopped during reasoning, so they check prefix agreement only.
+
+| Input tokens | Prefill s, old → new | Sampled system peak wired GiB, old → new | Peak worker footprint GiB, old → new |
+|---:|---:|---:|---:|
+| 32,768 | 117.33 → 117.11 | 15.31 → 16.58 | 9.26 → 9.27 |
+| 65,528 | 310.43 → 288.58 | 17.69 → 14.27 | 10.41 → 10.42 |
+| 130,808 | 892.98 → 904.02 | 20.16 → 16.20 | 10.20 → 10.34 |
+
+No additional swapouts occurred. I kept the change for the smaller
+indexer allocation and the lower observed wired peaks at long contexts.
+The worker footprint counter did not show a saving. Timing differences
+changed direction, and disk reads and other system activity varied.
+There is no established overall speedup. The app retains the same
+adaptive prefill limits.
+
+The NemoChonk architecture checks and signed app self-test passed.
+At 4K, the fresh reply and both cached repeats matched the previous
+binary's fresh reply. All four requests accepted 93 of 117 MTP drafts.
+Both repeats reused 4,092 prompt tokens.
+
+Inkling and Flash Next Coder
+matched on both regression prompts in previous, grouped, grouped, previous
+order. Mean decode rates in that order were 11.67, 39.98, 40.35 and
+40.21 tokens/s for Inkling and 2.45, 10.35, 10.45 and 10.21 for Coder.
+The first runs had a colder external drive cache. These short comparisons
+cannot establish exact speed parity. Flash Next and Qwen3.6 weights were
+unavailable.
+
+### NemoChonk high effort and MTP heads
+
+The app and onboarding profile now default to high reasoning effort. The
+native template and GGUF sampling defaults are unchanged. The worker's
+`/props` reported temperature 1.0, top-p 1.0, min-p 0.005 and top-k 0.
+High removes the separate 1,024-token thinking budget. A client can still
+select low. The default change can alter answers and time to first visible
+text. On three simple exact-answer prompts (first index, a Python slice
+sum and a word problem), low and high each scored 3/3 at seed 42 with
+native sampling. Total generated tokens including reasoning went from
+138 to 273 on the previous engine. This is a small correctness check.
+It cannot establish a general quality gain.
+
+I tested the [DASLab head](docs/les/speculative-decoding.md#nemochonk-nano-standalone-mtp)
+with its own Q8_0 vocabulary matrices. Both it and the compact Q6_K head
+use MXFP4 routed experts. The full head still needs the target context to
+validate the model pair. I kept the main IQ3_S model, F16 KV, 131,072
+context, high effort, adaptive prefill, 1,024 MiB prompt cache and 0.6 draft
+threshold fixed. Two proposals used three rows and 22 base slots. Three
+used four rows and 32 slots. Both kept eight lookahead slots.
+
+Three prompts asked for a Python interval merge, a refrigerator explanation
+and a binary search review. Each generated 192 tokens before the cap.
+The greedy order was Q6_K, DASLab two, DASLab three. Native sampling used
+the reverse order in fresh workers, also seed 42. Rates divide 576 generated
+tokens by total server decode time for each cell. They exclude prefill and
+draft loading. The Q6_K file was on the internal SSD and the DASLab file
+on the external drive. Memory is the largest worker lifetime footprint
+reported after a request during the first pass, which also included the
+three short questions.
+
+| Head | Max proposals | Greedy tok/s | Greedy accepted | Native tok/s | Native accepted | Peak MiB |
+|---|---:|---:|---:|---:|---:|---:|
+| Q6_K | 2 | 37.02 | 288/370 | 35.70 | 277/392 | 9,095 |
+| DASLab | 2 | 33.86 | 288/370 | 33.04 | 278/402 | 10,745 |
+| DASLab | 3 | 34.94 | 315/425 | 33.61 | 299/478 | 11,462 |
+
+All three heads/settings produced identical messages for each matching
+prompt and sampling mode, including reasoning. The capped requests only
+check the generated prefixes. On the same high-effort setting, Q6_K also
+matched the previous binary on the three complete answers and three
+greedy prefixes. I kept the smaller two-proposal Q6_K head as the default.
+These short runs do not establish long-context performance.
+
+The high-effort 4K cache test used a fresh request and two repeats per
+head. Both repeats reused 4,092 tokens, matched the first message and kept
+the same accepted/proposed counts (99/125 for Q6_K, 93/120 for DASLab).
+Q6_K also matched the previous engine on the high-effort fresh request.
+An explicit low-effort run with the original engine and updated app
+retained 93/117. The limit was 192 generated tokens. The NemoChonk
+architecture tests passed on CPU and Metal. The 15 onboarding tests
+and 15 router tests passed.
+
+The signed NemoChonk app passed its engine self-test. No new swapouts
+occurred. Inkling and Flash Next Coder matched the previous engine on
+the capital and Python prompts in previous, new, new, previous order.
+Mean decode rates in that order were 11.71, 40.07, 40.18 and 40.23
+tokens/s for Inkling and 2.45, 7.68, 7.68 and 7.59 for Coder. The first
+external-drive runs were cold. The short warmed runs do not establish
+exact speed parity. Flash Next and Qwen3.6 weights were unavailable.

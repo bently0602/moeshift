@@ -290,10 +290,17 @@ enum OriginalGGUF {
 
 /// Writes the router configuration from the bundled profile and the user's choices.
 enum ConfigWriter {
-    /// Until its draft model is downloaded, a profile drafts from repeated text alone, with the
-    /// settings measured before the draft (MACM5MAX36GB.md, DSpark drafting for Qwen3.6 and for
-    /// Inkling); the same fallback as tools/moe/onboarding.py.
+    /// Match the offline fallbacks in tools/moe/onboarding.py.
     static func withoutDraft(args: inout [String: Any], env: inout [String: Any]) {
+        if args["spec-type"] as? String == "draft-mtp" {
+            args["spec-type"] = "none"
+            for key in ["fit", "spec-draft-model", "spec-draft-n-max", "spec-draft-p-min"] {
+                args.removeValue(forKey: key)
+            }
+            env["LLAMA_MOE_DECODE_ROWS"] = 1
+            env["LLAMA_MOE_DECODE_WINDOW"] = 12
+            return
+        }
         args["spec-type"] = "ngram-simple"
         args["spec-draft-n-max"] = 1
         args["spec-draft-model"] = nil

@@ -84,8 +84,12 @@ class OnboardingTest(unittest.TestCase):
         writer.add_uint32(preset.arch + ".expert_count", 2)
         writer.add_uint32(preset.arch + ".expert_used_count", 1)
         data = np.arange(2048, dtype=np.float32).reshape(2, 32, 32)
-        for layer in range(2):
-            writer.add_tensor(f"blk.{layer}.ffn_gate_exps.weight", data)
+        if preset.arch == "nemochonk":
+            for family in ("up", "down"):
+                writer.add_tensor(f"blk.3.ffn_{family}_exps.weight", data)
+        else:
+            for layer in range(2):
+                writer.add_tensor(f"blk.{layer}.ffn_gate_exps.weight", data)
         writer.write_header_to_file()
         writer.write_kv_data_to_file()
         writer.write_tensors_to_file()
@@ -128,7 +132,7 @@ class OnboardingTest(unittest.TestCase):
             setup.prepare(preset, first, self.home)
 
     def test_complete_managed_qwen_skips_source_and_download(self):
-        preset = self.fixture(-1)
+        preset = self.fixture(2)
         managed = self.home / ".moeshift/models" / preset.alias
         managed.mkdir(parents=True)
         name = preset.files[0][0]
@@ -137,7 +141,7 @@ class OnboardingTest(unittest.TestCase):
         self.mock("onboarding.download", side_effect=AssertionError("unnecessary download"))
         # The draft model cannot be fetched: the profile falls back to n-gram drafting alone.
         self.mock("onboarding.direct_download", side_effect=ValueError("no network in tests"))
-        with patch("onboarding.choose", return_value=len(setup.PRESETS) - 1):
+        with patch("onboarding.choose", return_value=2):
             self.assertTrue(setup.wizard(self.config, False))
         config = json.loads(self.config.read_text())
         self.assertEqual(list(config["models"]), [preset.alias])
@@ -153,7 +157,7 @@ class OnboardingTest(unittest.TestCase):
         self.assertIn("drafting from repeated text only", self.log.getvalue())
 
     def test_qwen_draft_download_checked_and_reused(self):
-        preset = self.fixture(-1)
+        preset = self.fixture(2)
         blob = b"draft model bytes"
         draft = replace(preset.draft, size=len(blob), sha256=__import__("hashlib").sha256(blob).hexdigest())
         preset = replace(preset, draft=draft)
@@ -180,7 +184,7 @@ class OnboardingTest(unittest.TestCase):
         self.assertIsNone(setup.fetch_draft(preset, folder, False))
 
     def test_inkling_menu_order_and_default_config(self):
-        self.assertEqual([p.arch for p in setup.PRESETS], ["qwen4exp", "inkling2_loop", "qwen35moe"])
+        self.assertEqual([p.arch for p in setup.PRESETS], ["qwen4exp", "inkling2_loop", "qwen35moe", "nemochonk"])
         preset = self.fixture(1)
         model = self.source / preset.files[0][0]
         self.mock("onboarding.can_resolve", return_value=False)
@@ -198,8 +202,44 @@ class OnboardingTest(unittest.TestCase):
         self.assertNotIn("spec-draft-model", expected["models"][preset.alias]["args"])
         self.assertTrue((folder / "manifest.json").is_file())
 
+    def test_nemochonk_ungated_experts(self):
+        preset = self.fixture(3)
+        model = self.source / preset.files[0][0]
+        self.mock("onboarding.can_resolve", return_value=False)
+        with patch("onboarding.choose", return_value=3), patch("builtins.input", return_value=str(model)):
+            self.assertTrue(setup.wizard(self.config, False))
+        profile = json.loads(self.config.read_text())["models"][preset.alias]
+        args = profile["args"]
+        self.assertEqual(args["spec-type"], "none")
+        self.assertNotIn("fit", args)
+        self.assertFalse(any(key.startswith("spec-draft-") for key in args))
+        self.assertEqual(profile["env"]["LLAMA_MOE_DECODE_ROWS"], 1)
+        self.assertEqual(profile["env"]["LLAMA_MOE_DECODE_WINDOW"], 12)
+        self.assertEqual((Path(args["moe-experts"]) / "layer_003.bin").stat().st_size, preset.expert_bytes)
+
+    def test_nemochonk_mtp(self):
+        preset = setup.PRESETS[3]
+        profile = json.loads((ROOT / "configs/moeshift.json").read_text())["models"][preset.alias]
+        draft = self.home / preset.draft.file
+        self.assertEqual(Path(profile["args"]["spec-draft-model"]).name, draft.name)
+        setup.apply_draft(profile, draft)
+        args = profile["args"]
+        self.assertEqual(args["spec-draft-model"], str(draft))
+        self.assertEqual(args["spec-type"], "draft-mtp")
+        self.assertEqual(args["fit"], "off")
+        self.assertEqual(args["reasoning-effort"], "high")
+        for key in ("temp", "top-p", "top-k", "min-p", "chat-template", "chat-template-file"):
+            self.assertNotIn(key, args)
+        self.assertEqual(args["cache-ram"], 1024)
+        self.assertEqual(args["prefill-max-tokens"], 4096)
+        self.assertEqual(args["moe-prefill-bank"], 512)
+        self.assertEqual(args["spec-draft-n-max"], 2)
+        self.assertEqual(args["spec-draft-p-min"], "0.6")
+        self.assertEqual(profile["env"]["LLAMA_MOE_DECODE_ROWS"], 3)
+        self.assertEqual(profile["env"]["LLAMA_MOE_DECODE_WINDOW"], 22)
+
     def test_wrong_preset_and_space(self):
-        preset = self.fixture(-1)
+        preset = self.fixture(2)
         path = self.source / preset.files[0][0]
         with self.assertRaisesRegex(ValueError, "architecture"):
             setup.validate_shard(path, replace(preset, arch="wrong"), 0)
@@ -268,7 +308,7 @@ print("reconstructing file: 50%|###| 4.10kB / 8.20kB", flush=True)
             self.assertEqual((managed / Path(remote).name).read_bytes(), (self.source / Path(remote).name).read_bytes())
 
     def test_temporary_hf_install_failure_cleanup(self):
-        preset = self.fixture(-1)
+        preset = self.fixture(2)
         dest = self.home / "library"
         dest.mkdir()
         payload = next(self.source.glob("*.gguf")).read_bytes()

@@ -2556,6 +2556,19 @@ extern "C" {
             struct ggml_tensor  * beta,
             struct ggml_tensor  * state);
 
+    // CPU and Metal. Read one input state per sequence and save the last
+    // n_snapshots states at intervals of updates_per_token, ending at the final update.
+    GGML_API struct ggml_tensor * ggml_gated_delta_net_snapshots(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * g,
+            struct ggml_tensor  * beta,
+            struct ggml_tensor  * state,
+            int32_t               n_snapshots,
+            int32_t               updates_per_token);
+
     // custom operators
 
     typedef void (*ggml_custom1_op_t)(struct ggml_tensor * dst , const struct ggml_tensor * a, int ith, int nth, void * userdata);

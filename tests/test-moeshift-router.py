@@ -97,6 +97,8 @@ class RouterTest(unittest.TestCase):
             value["args"].update({"alias": name, "model": f"{name}.gguf", "ctx-size": ctx})
             value["env"]["LLAMA_MOE_DECODE_WINDOW"] = ctx // 1024
             value["env"]["LLAMA_MOE_PROTECTED_SLOTS"] = 0
+            if name == "b":
+                value["args"]["fit"] = "off"
             self.config["models"][name] = value
         self.path = self.root / "server.json"
         self.path.write_text(json.dumps(self.config))
@@ -155,6 +157,10 @@ class RouterTest(unittest.TestCase):
                     "LES_BLOCK_DIAG", "MB_DUMP_INP_EMBD"):
             self.assertNotIn(key, worker["env"])
         self.assertEqual(worker["env"]["LLAMA_MOE_DECODE_WINDOW"], "2")
+
+    def test_fit_is_per_profile(self):
+        self.assertEqual(self.infer("b")["args"]["--fit"], "off")
+        self.assertNotIn("--fit", self.infer("a")["args"])
 
     def test_reject_parallel_and_external_host(self):
         for args in (("--parallel", "2"), ("--host", "0.0.0.0")):
